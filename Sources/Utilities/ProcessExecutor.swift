@@ -22,6 +22,7 @@ enum ProcessExecutor {
             if upper.hasPrefix("DYLD_") ||
                upper.hasPrefix("LD_") ||
                upper == "SIDECAR_TOKEN" ||
+               upper == "DITTO_API_TOKEN" ||
                upper == "BASH_ENV" ||
                upper == "ENV" ||
                upper == "IFS" {

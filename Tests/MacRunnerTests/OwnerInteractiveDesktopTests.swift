@@ -477,6 +477,57 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
         XCTAssertEqual(appRes.url, "https://example.com")
     }
 
+    /// The bearer token already stops a web page; these checks hold even if the token leaks.
+    func testDesktopTunnelRejectsBrowserAndMalformedRequests() async throws {
+        let token = "ditto_owner_desktop_tunnel_secret_987654321"
+        let backend = MockDesktopBackend()
+        let controller = try OwnerDesktopController(
+            config: OwnerDesktopConfig(accessPolicy: .ownerOnly, enabled: true, bindHost: "127.0.0.1", tunnelPort: 0),
+            backend: backend
+        )
+        let port = try await controller.startLoopbackTunnel(authToken: token)
+        let auth = "Authorization: Bearer \(token)\r\n"
+        let host = "Host: 127.0.0.1:\(port)\r\n"
+        func status(_ head: String, body: String = "") throws -> String {
+            try Self.rawStatus(port: port, request: "\(head)\r\n\(body)")
+        }
+
+        XCTAssertEqual(try status("GET /v1/desktop/status HTTP/1.1\r\n\(host)\(auth)"), "200")
+        let input = "{\"action\":\"click\",\"x\":1,\"y\":1}"
+        let post = "POST /v1/desktop/input HTTP/1.1\r\nContent-Length: \(input.utf8.count)\r\n\(auth)"
+        XCTAssertEqual(try status("\(post)\(host)Origin: https://evil.example\r\n", body: input), "403")
+        XCTAssertEqual(try status("\(post)\(host)Sec-Fetch-Site: cross-site\r\n", body: input), "403")
+        XCTAssertEqual(try status("\(post)Host: evil.example:\(port)\r\n", body: input), "403")
+        XCTAssertEqual(try status(post, body: input), "400", "Missing Host")
+        XCTAssertEqual(try status("\(post)\(host)Transfer-Encoding: chunked\r\n", body: input), "400")
+        XCTAssertEqual(try status("\(post)\(host)", body: input + "GET / HTTP/1.1"), "400", "Smuggled request")
+        XCTAssertTrue(backend.receivedInputs.isEmpty, "A rejected request must not reach the desktop")
+
+        await controller.stopLoopbackTunnel()
+        XCTAssertThrowsError(try status("GET /v1/desktop/status HTTP/1.1\r\n\(host)\(auth)"), "The listener must be closed")
+        XCTAssertNil(ProcessExecutor.scrubbedEnvironment(from: ["DITTO_API_TOKEN": "x"])["DITTO_API_TOKEN"])
+    }
+
+    private static func rawStatus(port: UInt16, request: String) throws -> String {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = UInt32(INADDR_LOOPBACK).bigEndian
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard connected == 0 else { throw POSIXError(.ECONNREFUSED) }
+        _ = request.withCString { write(fd, $0, strlen($0)) }
+        var buffer = [UInt8](repeating: 0, count: 64)
+        let count = read(fd, &buffer, buffer.count)
+        guard count > 12 else { throw POSIXError(.ECONNRESET) }
+        return String(decoding: buffer[9..<12], as: UTF8.self)
+    }
+
     func testTimedOutDesktopTunnelRequestDoesNotExecuteQueuedSideEffectsAfter504() async throws {
         final class BlockingDesktopBackend: OwnerDesktopBackend, @unchecked Sendable {
             let backendName = "blocking-mock"

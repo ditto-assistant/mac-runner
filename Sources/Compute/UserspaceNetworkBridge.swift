@@ -19,6 +19,8 @@ enum UserspacePacketDropReason: String, Codable, Sendable, Equatable, Hashable {
     case unspecifiedAddress = "unspecified-address"
     case ipv4MappedIPv6 = "ipv4-mapped-ipv6"
     case nat64Prefix = "nat64-prefix"
+    case ipv6Transition = "ipv6-transition"
+    case specialUse = "special-use"
     case mdns = "mdns"
     case localDiscoveryPort = "local-discovery-port"
     case smtpAbusePort = "smtp-abuse-port"
@@ -440,6 +442,11 @@ final class UserspacePacketFilter: @unchecked Sendable {
         if (ip & 0xFFFF_0000) == 0xC0A8_0000 {
             return .rfc1918
         }
+        // 192.0.0.0/24 (IETF protocol assignments), 192.88.99.0/24 (6to4 relay anycast),
+        // 198.18.0.0/15 (benchmarking, also this bridge's own subnet)
+        if (ip & 0xFFFF_FF00) == 0xC000_0000 || (ip & 0xFFFF_FF00) == 0xC058_6300 || (ip & 0xFFFE_0000) == 0xC612_0000 {
+            return .specialUse
+        }
         // 224.0.0.251 (mDNS)
         if ip == 0xE000_00FB {
             return .mdns
@@ -475,6 +482,19 @@ final class UserspacePacketFilter: @unchecked Sendable {
             if addr[4..<12].allSatisfy({ $0 == 0 }) || (addr[4] == 0x00 && addr[5] == 0x01) {
                 return .nat64Prefix
             }
+        }
+        // Prefixes that embed an IPv4 address, which would otherwise carry a blocked one past the
+        // IPv4 rules: ::/96 (IPv4-compatible), ::ffff:0:0:0/96 (IPv4-translated), 2002::/16 (6to4)
+        // and 2001::/32 (Teredo)
+        if addr[0..<12].allSatisfy({ $0 == 0 }) ||
+            (addr[0..<8].allSatisfy({ $0 == 0 }) && addr[8..<12].elementsEqual([0xFF, 0xFF, 0, 0])) ||
+            addr[0..<2].elementsEqual([0x20, 0x02]) ||
+            addr[0..<4].elementsEqual([0x20, 0x01, 0, 0]) {
+            return .ipv6Transition
+        }
+        // fec0::/10 (deprecated site-local)
+        if addr[0] == 0xFE && (addr[1] & 0xC0) == 0xC0 {
+            return .specialUse
         }
         // fe80::/10 (Link-local)
         if addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80 {
@@ -655,6 +675,8 @@ struct ParsedRelayEndpoint: Sendable, Equatable {
         }
         return "\(host):\(port)"
     }
+
+    var isLoopback: Bool { ["127.0.0.1", "::1", "localhost"].contains(host.lowercased()) }
 }
 
 /// Length-prefixed framed client for connecting to a Ditto Egress Relay endpoint.
@@ -1213,14 +1235,18 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
 
     /// Establishes a non-blocking, strictly timeout-bounded connection to the configured
     /// `host:port` Ditto Egress Relay so black-holed endpoints never stall the VM driver actor.
-    /// Uses TLS for `tls://` endpoints and plain TCP for unauthenticated local/legacy connections.
+    /// Always uses verified TLS, also when the endpoint names no scheme, as the default one does.
+    /// Plain TCP needs an explicit `tcp://` and a loopback host.
     func connect(timeoutSeconds: Int = 5) throws {
         let parsed = try Self.parseEndpoint(endpoint)
-        if parsed.scheme == .tls {
+        guard parsed.scheme == .tcp else {
             _ = try connectTLSReturningConnection(parsed: parsed, timeoutSeconds: timeoutSeconds)
-        } else {
-            _ = try connectReturningConnection(timeoutSeconds: timeoutSeconds)
+            return
         }
+        guard parsed.isLoopback else {
+            throw EgressRelayError.relayUnreachable(endpoint: endpoint, reason: "Plain tcp:// is only allowed on loopback; use tls://")
+        }
+        _ = try connectReturningConnection(timeoutSeconds: timeoutSeconds)
     }
 
     private func connectTLSReturningConnection(

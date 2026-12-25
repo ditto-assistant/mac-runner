@@ -201,6 +201,7 @@ protocol OwnerDesktopBackend: Sendable {
 struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
     static let defaultMaxScreenshotBytes = 4 * 1024 * 1024
     static let hardMaxScreenshotBytes = 8 * 1024 * 1024
+    private static let helperTimeoutSeconds: TimeInterval = 15
 
     let backendName = "native-macos-owner-desktop"
 
@@ -232,20 +233,15 @@ struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
             .appendingPathComponent("mac-runner-desktop-\(UUID().uuidString).\(scFormat)")
         defer { try? FileManager.default.removeItem(at: tmpFile) }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        proc.arguments = ["-x", "-t", scFormat, tmpFile.path]
-        let errPipe = Pipe()
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        guard proc.terminationStatus == 0 else {
-            let errMsg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let result = try ProcessExecutor.run(
+            "/usr/sbin/screencapture", arguments: ["-x", "-t", scFormat, tmpFile.path], timeout: Self.helperTimeoutSeconds
+        ) else {
+            throw OwnerDesktopError.screenCaptureFailed("screencapture timed out")
+        }
+        guard result.succeeded else {
+            let errMsg = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             throw OwnerDesktopError.screenCaptureFailed(
-                errMsg.isEmpty ? "screencapture exited with status \(proc.terminationStatus)" : errMsg
+                errMsg.isEmpty ? "screencapture exited with status \(result.terminationStatus)" : errMsg
             )
         }
 
@@ -450,7 +446,7 @@ struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
             }
         }
         if let bundleId, !bundleId.isEmpty {
-            guard bundleId.range(of: #"^[A-Za-z0-9.-]{2,128}$"#, options: .regularExpression) != nil else {
+            guard bundleId.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]{1,127}$"#, options: .regularExpression) != nil else {
                 throw OwnerDesktopError.invalidApplication("Bundle ID '\(bundleId)' is invalid")
             }
         }
@@ -501,20 +497,13 @@ struct NativeMacOSDesktopBackend: OwnerDesktopBackend {
             )
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = args
-        let errPipe = Pipe()
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        guard proc.terminationStatus == 0 else {
-            let errMsg = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let result = try ProcessExecutor.run("/usr/bin/open", arguments: args, timeout: Self.helperTimeoutSeconds) else {
+            throw OwnerDesktopError.commandFailed("/usr/bin/open timed out")
+        }
+        guard result.succeeded else {
+            let errMsg = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             throw OwnerDesktopError.commandFailed(
-                errMsg.isEmpty ? "/usr/bin/open exited with status \(proc.terminationStatus)" : errMsg
+                errMsg.isEmpty ? "/usr/bin/open exited with status \(result.terminationStatus)" : errMsg
             )
         }
 
@@ -631,6 +620,7 @@ final class OwnerDesktopRequestExpirationGate: @unchecked Sendable {
 
 final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
     static let defaultRequestTimeoutSeconds: TimeInterval = 30.0
+    private static let maxBodyBytes = 1024 * 1024
 
     let config: OwnerDesktopConfig
     private let authToken: String
@@ -638,10 +628,14 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
     private let requestTimeoutSeconds: TimeInterval
 
     private let lock = NSLock()
-    private var listenFD: Int32 = -1
+    /// Closing this end tells the accept loop to stop. Only the loop closes the listening socket, so
+    /// its descriptor cannot be reused by another thread while `accept` still runs on it.
+    private var stopSignal: FileHandle?
     private var boundPortValue: UInt16 = 0
     private var running = false
+    private let acceptGroup = DispatchGroup()
     private let acceptQueue = DispatchQueue(label: "com.mac-runner.owner-desktop-tunnel", qos: .userInitiated)
+    private let connectionLimiter = ConnectionLimiter(maxConcurrent: SidecarServer.maxConcurrentConnections)
 
     var boundPort: UInt16 {
         lock.lock()
@@ -675,7 +669,8 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        // Must not wait: the accept queue itself can release the last reference.
+        signalStop()
     }
 
     @discardableResult
@@ -693,6 +688,7 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
         guard fd >= 0 else {
             throw OwnerDesktopError.tunnelBindFailed("socket() failed (errno \(errno))")
         }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
 
         var reuse: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
@@ -740,31 +736,49 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
             throw OwnerDesktopError.nonLoopbackBindForbidden("Kernel socket address was not 127.0.0.1")
         }
 
+        var stopFDs: [Int32] = [-1, -1]
+        guard Darwin.pipe(&stopFDs) == 0 else {
+            let err = errno
+            Darwin.close(fd)
+            throw OwnerDesktopError.tunnelBindFailed("pipe() failed (errno \(err))")
+        }
+        for stopFD in stopFDs { _ = Darwin.fcntl(stopFD, F_SETFD, FD_CLOEXEC) }
+
         let resolvedPort = UInt16(bigEndian: actualAddr.sin_port)
+        let stopFD = stopFDs[0]
         lock.lock()
-        listenFD = fd
+        stopSignal = FileHandle(fileDescriptor: stopFDs[1], closeOnDealloc: true)
         boundPortValue = resolvedPort
         running = true
         lock.unlock()
 
-        acceptQueue.async { [weak self] in
-            self?.acceptLoop(listenFD: fd)
+        acceptGroup.enter()
+        acceptQueue.async { [weak self, acceptGroup] in
+            self?.acceptLoop(listenFD: fd, stopFD: stopFD, boundPort: resolvedPort)
+            Darwin.close(fd)
+            Darwin.close(stopFD)
+            acceptGroup.leave()
         }
         return resolvedPort
     }
 
+    /// Returns once the listening socket is closed, so the port can be bound again.
     func stop() {
+        if signalStop() { acceptGroup.wait() }
+    }
+
+    /// Returns `false` if the tunnel was not running.
+    @discardableResult
+    private func signalStop() -> Bool {
         lock.lock()
-        let fd = listenFD
-        listenFD = -1
+        let signal = stopSignal
+        stopSignal = nil
         running = false
         boundPortValue = 0
         lock.unlock()
-
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
+        guard let signal else { return false }
+        try? signal.close()
+        return true
     }
 
     /// Probes whether macOS Screen Sharing (RFB / VNC) is listening strictly on loopback.
@@ -772,6 +786,7 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
         guard port > 0 else { return false }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
         defer { Darwin.close(fd) }
 
         var tv = timeval(tv_sec: 0, tv_usec: 100_000)
@@ -794,8 +809,19 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
 
     // MARK: - HTTP Request Loop
 
-    private func acceptLoop(listenFD: Int32) {
-        while isRunning {
+    private func acceptLoop(listenFD: Int32, stopFD: Int32, boundPort: UInt16) {
+        while true {
+            var fds = [
+                pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: stopFD, events: Int16(POLLIN), revents: 0)
+            ]
+            if Darwin.poll(&fds, nfds_t(fds.count), -1) < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            guard fds[1].revents == 0, fds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0 else { return }
+            guard fds[0].revents & Int16(POLLIN) != 0 else { continue }
+
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
@@ -804,29 +830,57 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
                 }
             }
             if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
+                if errno == EINTR || errno == EAGAIN || errno == ECONNABORTED { continue }
+                return
             }
+            _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
             // Enforce peer is strictly 127.0.0.1
             guard clientAddr.sin_addr.s_addr == UInt32(INADDR_LOOPBACK).bigEndian else {
                 Darwin.close(clientFD)
                 continue
             }
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleClient(clientFD)
+            guard connectionLimiter.tryAcquire() else {
+                let busy = SidecarHTTPResponse.error(
+                    statusCode: 503, reasonPhrase: "Service Unavailable", code: "busy", message: "Too many connections"
+                )
+                var noSigPipe: Int32 = 1
+                _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                SidecarServer.writeAll(busy.serialize(), to: clientFD)
+                Darwin.close(clientFD)
+                continue
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, connectionLimiter] in
+                defer {
+                    Darwin.close(clientFD)
+                    connectionLimiter.release()
+                }
+                self?.handleClient(clientFD, boundPort: boundPort)
             }
         }
     }
 
-    private func handleClient(_ clientFD: Int32) {
-        defer { Darwin.close(clientFD) }
+    private func handleClient(_ clientFD: Int32, boundPort: UInt16) {
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var tv = timeval(tv_sec: 5, tv_usec: 0)
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        guard let rawRequest = readHTTPRequest(fd: clientFD) else {
+        let rawRequest: SidecarHTTPRequest
+        let readDeadline = max(SidecarServer.maxRequestReadDurationSeconds, requestTimeoutSeconds)
+        switch SidecarServer.readHTTPRequest(
+            from: clientFD, maxDurationSeconds: readDeadline, maxBodyBytes: Self.maxBodyBytes
+        ) {
+        case .empty:
+            return
+        case .failure(let response):
+            SidecarServer.writeAll(response.serialize(), to: clientFD)
+            return
+        case .request(let request):
+            rawRequest = request
+        }
+        if let rejection = SidecarServer.browserRequestRejection(rawRequest, boundPort: boundPort) {
+            SidecarServer.writeAll(rejection.serialize(), to: clientFD)
             return
         }
 
@@ -924,87 +978,14 @@ final class OwnerDesktopLoopbackTunnel: @unchecked Sendable {
         sendRawResponse(fd: clientFD, status: box.status, statusText: box.statusText, body: box.data)
     }
 
-    private struct ParsedHTTPRequest {
-        var method: String
-        var path: String
-        var headers: [String: String]
-        var body: Data
-    }
-
-    private func readHTTPRequest(fd: Int32) -> ParsedHTTPRequest? {
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        let maxHeaderBytes = 64 * 1024
-        let maxBodyBytes = 1 * 1024 * 1024
-
-        var headerEndRange: Range<Data.Index>?
-        let delimiter = Data("\r\n\r\n".utf8)
-        while headerEndRange == nil && buffer.count < maxHeaderBytes {
-            let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
-            buffer.append(chunk, count: n)
-            headerEndRange = buffer.range(of: delimiter)
-        }
-        guard let endRange = headerEndRange else { return nil }
-
-        let headerData = buffer[..<endRange.lowerBound]
-        guard let headerText = String(data: headerData, encoding: .utf8) else { return nil }
-        let lines = headerText.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else { return nil }
-        let method = String(parts[0]).uppercased()
-        let rawPath = String(parts[1]).split(separator: "?").first.map(String.init) ?? "/"
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[key] = value
-            }
-        }
-
-        let contentLength: Int
-        if let rawCL = headers["content-length"] {
-            guard let parsed = Int(rawCL), parsed >= 0, parsed <= maxBodyBytes else { return nil }
-            contentLength = parsed
-        } else {
-            contentLength = 0
-        }
-
-        var body = Data(buffer[endRange.upperBound...])
-        while body.count < contentLength {
-            let remaining = contentLength - body.count
-            let n = Darwin.read(fd, &chunk, min(chunk.count, remaining))
-            if n <= 0 { break }
-            body.append(chunk, count: n)
-        }
-        guard body.count >= contentLength else { return nil }
-        if body.count > contentLength {
-            body = Data(body.prefix(contentLength))
-        }
-        return ParsedHTTPRequest(method: method, path: rawPath, headers: headers, body: body)
-    }
-
     private func sendJSONResponse(fd: Int32, status: Int, statusText: String, body: [String: String]) {
         let data = (try? JSONEncoder().encode(body)) ?? Data("{}".utf8)
         sendRawResponse(fd: fd, status: status, statusText: statusText, body: data)
     }
 
     private func sendRawResponse(fd: Int32, status: Int, statusText: String, body: Data) {
-        let header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        payload.append(body)
-        payload.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var sent = 0
-            while sent < raw.count {
-                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
-                if n <= 0 { break }
-                sent += n
-            }
-        }
+        let response = SidecarHTTPResponse(statusCode: status, reasonPhrase: statusText, headers: [], body: body)
+        SidecarServer.writeAll(response.serialize(), to: fd)
     }
 }
 

@@ -453,7 +453,19 @@ enum PacketFilterRuleGenerator {
         "::/128",
         "::1/128",
         "::ffff:0:0/96",
-        "fe80::/10"
+        "fe80::/10",
+        // Kept in step with `UserspacePacketFilter`
+        "192.0.0.0/24",
+        "192.88.99.0/24",
+        "198.18.0.0/15",
+        "240.0.0.0/4",
+        "::/96",
+        "::ffff:0:0:0/96",
+        "64:ff9b::/96",
+        "64:ff9b:1::/48",
+        "2001::/32",
+        "2002::/16",
+        "fec0::/10"
     ]
 
     static let mdnsAddresses = [

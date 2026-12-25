@@ -566,7 +566,14 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
 #else
 /// Fallback driver on non-Apple-Silicon or platforms without Virtualization.framework.
 actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
+    typealias EgressRelayFactory = @Sendable (EgressTunnelConfig) throws -> any EgressRelayTransport
+
     nonisolated let driverName = "Virtualization.framework (unavailable)"
+
+    init() {}
+
+    /// No VM ever starts here, so the relay is never opened.
+    init(relayFactory _: @escaping EgressRelayFactory) {}
 
     nonisolated func checkHostSupport() throws {
         throw MacOSVMError.unsupportedHost("macOS Virtualization.framework requires Apple Silicon (arm64)")

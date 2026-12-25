@@ -115,3 +115,19 @@ Fixes for issues reported through GitHub Private Vulnerability Reporting. Pass 6
 | **P7-09** | **High** | `MacOSVMManager.swift` | Decisions used stale in-memory VM records, so a second process could boot a running VM again, destroy a live one, or treat a corrupt registry as empty, bypassing the 2-VM cap. | Every transition is decided under the registry lock against the stored record, and an unreadable registry is an error. | `LifecycleIntegrityRegressionTests` |
 | **P7-10** | **High** | `HostSecurityVerifier.swift`, `HardwareAttestation.swift` | Full Security was inferred from chip properties that do not change when boot policy is downgraded, and `bputil` output was never matched. | The booted LocalPolicy flags are read directly. `tier2-strict-mdm` and `public_pool` require verified Full Security. | `testLocalPolicyFlagsDecideBootSecurity`, `testBputilOutputParsing`, `testBootSecurityIsNeverClaimedFromChipProperties` |
 | **P7-11** | **Low** | `ComputeNode.swift` (`LeaseManager`) | A rejected or terminated lease could be re-signed as completed, and a stale snapshot could lift a manual pause. | Terminal states are final, and only an explicit resume lifts an explicit pause. | `testTerminalLeasesCannotBeRewrittenAsCompleted`, `testStaleSnapshotCannotClearManualPause` |
+
+---
+
+## Pass 8: Externally Reported Findings (2026-12-25)
+
+More fixes for issues reported through GitHub Private Vulnerability Reporting.
+
+| ID | Severity | Location | Issue | Fix Applied | Regression Test |
+|---|---|---|---|---|---|
+| **P8-01** | **High** | `DiskCleanupService.swift` | The host user listed and then deleted the contents of a dedicated user's `_work` by path. A CI job that swapped `_work` for a link in between could have the host user's own folders deleted, including by the hourly automatic cleanup. | The whole cleanup of a dedicated user's workspace runs as that user. | `ServiceUserFileBoundaryTests` |
+| **P8-02** | **Medium** | `UninstallService.swift`, `ConfigService.swift` | Uninstall resolved links in a dedicated user's storage and could remove the target as root. | Linked storage is ignored, and workspaces are always removed as the user whose home holds them. | `testUninstallIgnoresRedirectedServiceUserStorage`, `testWorkspaceRemovalAlwaysRunsAsTheHomeOwner` |
+| **P8-03** | **Low** | `RunnerLogs.swift` | Runner events were appended to `runner.log` even if a CI job had hard-linked it to another file. | Files with more than one link are refused. | `testRunnerEventsAreNotAppendedToAHardLinkedFile` |
+| **P8-04** | **High** | `UserspaceNetworkBridge.swift` (`DittoEgressRelayClient.connect`) | Relay endpoints without a scheme, including the default one, were contacted over plain TCP, so VM traffic could be read or altered on the way. | They use verified TLS. Plain TCP needs `tcp://` and a loopback host. | `testRelayWithoutASchemeNeverFallsBackToPlaintext` |
+| **P8-05** | **Low** | `UserspaceNetworkBridge.swift`, `NetworkIsolation.swift` | IPv6 forms that embed an IPv4 address, and some special-use ranges, passed the guest address filter. | Both the userspace filter and the `pf` rules block them. | `testAddressesThatHideABlockedDestinationAreBlocked` |
+| **P8-06** | **Medium** | `WorkerDaemon.swift`, `WorkerRelaySession.swift` | VMs started by a worker did not use its authenticated relay session or its trust anchors. | Each VM opens its own connection with the worker's session, moves to the new one on renewal, and is cut off when the session is lost. | `testVMsRelayOnlyOverTheWorkersCurrentSession`, `testVirtualizationWorkerRefusesToStartAVMWithoutASession` |
+| **P8-07** | **Low** | `OwnerDesktopController.swift` | The owner desktop tunnel relied on its bearer token alone, without the sidecar's browser, `Host`, request framing and connection limits, and its helper processes had no timeout. | It shares the sidecar's request parser and checks. | `testDesktopTunnelRejectsBrowserAndMalformedRequests` |

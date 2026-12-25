@@ -10,13 +10,33 @@ struct DiskCleanupReport: Equatable {
 struct DiskCleanupService {
     private let fileManager: FileManager
     private let homeDirectory: URL
+    private let usersRoot: URL
+    private let runAsServiceUser: ServiceUserCommand
+
+    /// Runs a shell command as a service user and returns its output, or `nil` if it failed.
+    typealias ServiceUserCommand = (_ username: String, _ command: String) -> String?
 
     init(
         fileManager: FileManager = .default,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        usersRoot: URL = URL(fileURLWithPath: "/Users"),
+        runAsServiceUser: @escaping ServiceUserCommand = Self.sudoShell
     ) {
         self.fileManager = fileManager
         self.homeDirectory = homeDirectory
+        self.usersRoot = usersRoot
+        self.runAsServiceUser = runAsServiceUser
+    }
+
+    private static func sudoShell(username: String, command: String) -> String? {
+        guard UserIsolationService.isValidUsername(username) else { return nil }
+        let result = try? ProcessExecutor.run(
+            "/usr/bin/sudo",
+            arguments: UserIsolationService.sudoShellArguments(username: username, shell: "/bin/bash", command: command),
+            timeout: 120
+        )
+        guard let result, result.succeeded else { return nil }
+        return result.output
     }
 
     func availableDiskBytes() -> Int64? {
@@ -32,6 +52,8 @@ struct DiskCleanupService {
     ) throws -> DiskCleanupReport {
         var candidates: [URL] = []
         var skipped: [String] = []
+        var reclaimedBytes: Int64 = 0
+        var removedPaths: [String] = []
 
         for runner in runners {
             guard runner.status != .running && !runner.busy else {
@@ -40,11 +62,26 @@ struct DiskCleanupService {
             }
 
             let isolation = runner.effectiveIsolationMode(global: globalIsolationMode)
-            guard isolation != .container,
-                  let runnerDirectory = try? RunnerDirectory.path(for: runner.id, isolation: isolation) else {
+            let runnerDirectory = RunnerDirectory.directoryURL(
+                for: runner.id, isolation: isolation, currentHome: homeDirectory, usersRoot: usersRoot
+            )
+            switch isolation {
+            case .container:
                 continue
+            case .none:
+                candidates.append(runnerDirectory.appendingPathComponent("_work", isDirectory: true))
+            case .dedicatedUser(let username):
+                // CI jobs own everything below this home and can replace `_work` with a link to the
+                // host user's files, so it is only ever touched with the service user's own rights.
+                let command = Self.workspaceCleanupCommand(runnerDirectory: runnerDirectory.path, dryRun: dryRun)
+                guard let output = runAsServiceUser(username, command) else {
+                    print("Could not clean up the workspace of runner '\(runner.name)'.")
+                    continue
+                }
+                let cleaned = Self.parseWorkspaceCleanup(output, runnerDirectory: runnerDirectory)
+                reclaimedBytes += cleaned.bytes
+                removedPaths.append(contentsOf: cleaned.paths)
             }
-            candidates.append(URL(fileURLWithPath: runnerDirectory).appendingPathComponent("_work", isDirectory: true))
         }
 
         // Shared caches can be in use by any job, so only touch them when every
@@ -53,8 +90,6 @@ struct DiskCleanupService {
             candidates.append(contentsOf: sharedCICacheDirectories())
         }
 
-        var reclaimedBytes: Int64 = 0
-        var removedPaths: [String] = []
         for directory in candidates where fileManager.fileExists(atPath: directory.path) {
             let children = (try? fileManager.contentsOfDirectory(
                 at: directory,
@@ -77,6 +112,31 @@ struct DiskCleanupService {
             skippedRunnerNames: skipped.sorted(),
             dryRun: dryRun
         )
+    }
+
+    private static let outputMarker = "mac-runner-cleanup"
+
+    /// Prints a marker, the size of `_work` in KiB and its entries, then empties it unless `dryRun`.
+    static func workspaceCleanupCommand(runnerDirectory: String, dryRun: Bool) -> String {
+        let quoted = "'" + runnerDirectory.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let list = "/usr/bin/find . -mindepth 1 -maxdepth 1"
+        return """
+        cd \(quoted) 2>/dev/null || exit 0; \
+        [ -d _work ] && [ ! -L _work ] && cd _work || exit 0; \
+        echo "\(outputMarker) $(/usr/bin/du -sk . 2>/dev/null | /usr/bin/cut -f1)"; \
+        \(list) -print 2>/dev/null\(dryRun ? "" : "; \(list) -exec /bin/rm -rf {} +")
+        """
+    }
+
+    /// The output is written by the service user's shell, so it is only ever used for reporting.
+    static func parseWorkspaceCleanup(_ output: String, runnerDirectory: URL) -> (bytes: Int64, paths: [String]) {
+        let lines = output.split(separator: "\n").map { $0.filter { !$0.isNewline && $0.asciiValue.map { $0 >= 0x20 } ?? true } }
+        guard let start = lines.firstIndex(where: { $0.hasPrefix(outputMarker + " ") }) else { return (0, []) }
+        let kibibytes = Int64(lines[start].dropFirst(outputMarker.count + 1)) ?? 0
+        let work = runnerDirectory.appendingPathComponent("_work", isDirectory: true)
+        let paths = lines[(start + 1)...].filter { $0.hasPrefix("./") }.map { work.path + "/" + $0.dropFirst(2) }
+        guard !paths.isEmpty, kibibytes >= 0, kibibytes < Int64.max / 1024 else { return (0, paths) }
+        return (kibibytes * 1024, paths)
     }
 
     private func sharedCICacheDirectories() -> [URL] {

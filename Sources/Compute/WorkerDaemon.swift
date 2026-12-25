@@ -1885,6 +1885,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     private var leases: [String: Lease] = [:]
     /// Set by `cleanupAllLeases`, which ends this executor's work for good.
     private var isStopping = false
+    private let relaySession: WorkerRelaySession?
 
     init(
         maxSlots: Int = 2,
@@ -1896,7 +1897,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         enableInteractiveDesktop: Bool = false,
         desktopController: OwnerDesktopController? = nil,
         guestJobsEnabled: Bool = false,
-        guestStartTimeout: Duration = .seconds(100)
+        guestStartTimeout: Duration = .seconds(100),
+        relaySession: WorkerRelaySession? = nil
     ) throws {
         if accessPolicy == .publicPool && (enableInteractiveDesktop || desktopController != nil) {
             throw OwnerDesktopError.forbiddenInPublicPool(
@@ -1906,7 +1908,15 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         guard accessPolicy != .publicPool || !guestJobsEnabled else {
             throw MacOSVMError.securityPolicyViolation("Jobs through the host-guest channel are owner_only")
         }
-        self.vmManager = vmManager ?? MacOSVMManager(maxConcurrentVMs: maxSlots)
+        if let vmManager {
+            self.vmManager = vmManager
+        } else if let relaySession {
+            let driver = VirtualizationFrameworkVMDriver(relayFactory: { _ in try relaySession.openTransport() })
+            self.vmManager = MacOSVMManager(driver: driver, maxConcurrentVMs: maxSlots)
+        } else {
+            self.vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        }
+        self.relaySession = relaySession
         self.baseImagePath = baseImagePath
         self.hardwareModelPath = hardwareModelPath
         self.auxiliaryStoragePath = auxiliaryStoragePath
@@ -1948,6 +1958,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 guard !isStopping else { return .failed("This worker is stopping") }
                 guard leases[leaseId] == nil else {
                     return .failed("A VM is already running for lease '\(leaseId)'")
+                }
+                guard relaySession?.isActive != false else {
+                    return .failed("No authenticated egress relay session is active (fail-closed)")
                 }
                 let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
                 let memBytes = UInt64(max(2, payload?.memoryGib ?? 4)) * 1_073_741_824
@@ -2139,6 +2152,8 @@ actor WorkerDaemon {
     private let relayTLSTrustAnchors: [SecCertificate]?
     private let sn118: SN118NodeClient?
     private var sn118Report: Task<Void, Never>?
+    /// Shared with the VM executor, so every VM uses this worker's authenticated relay session.
+    private let vmRelaySession = WorkerRelaySession()
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
@@ -2266,7 +2281,8 @@ actor WorkerDaemon {
                     auxiliaryStoragePath: config.vmAuxStoragePath,
                     accessPolicy: config.accessPolicy,
                     enableInteractiveDesktop: config.enableDesktop,
-                    desktopController: resolvedDesktopController
+                    desktopController: resolvedDesktopController,
+                    relaySession: vmRelaySession
                 )
             }
         }
@@ -2724,6 +2740,7 @@ actor WorkerDaemon {
             relayRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
             logger("[mac-runner worker] egress relay renewal failed (fail-closed; retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
             bridge?.attachRelay(nil)
+            vmRelaySession.clear()
             relayClient?.disconnect()
             relayClient = nil
         }
@@ -2836,6 +2853,13 @@ actor WorkerDaemon {
         let effectiveExpiry = min(sessionExpiry, authExpiry)
         let remaining = effectiveExpiry.timeIntervalSince(now)
         let renewMargin = min(60.0, max(1.0, remaining * 0.2))
+        vmRelaySession.update(WorkerRelaySession.Credentials(
+            endpoint: session.relayEndpoint,
+            sessionToken: session.sessionToken,
+            expiresAt: effectiveExpiry,
+            trustAnchors: relayTLSTrustAnchors,
+            timeoutSeconds: config.relayTimeoutSeconds
+        ))
         self.relayExpiresAt = effectiveExpiry
         self.relayRenewAt = effectiveExpiry.addingTimeInterval(-renewMargin)
         self.relayRenewalFailureCount = 0
@@ -2847,6 +2871,7 @@ actor WorkerDaemon {
     }
 
     private func teardownTransport() async {
+        vmRelaySession.clear()
         if let activeBridge = bridge {
             activeBridge.stop()
             bridge = nil

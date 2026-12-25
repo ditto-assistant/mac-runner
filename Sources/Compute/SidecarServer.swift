@@ -389,12 +389,28 @@ struct SidecarHTTPResponse: Sendable {
     }
 }
 
-private enum HTTPReadResult {
+enum SidecarHTTPReadResult {
     case request(SidecarHTTPRequest)
     case empty
-    case badRequest(String)
-    case payloadTooLarge
-    case requestTimeout
+    case failure(SidecarHTTPResponse)
+
+    static func badRequest(_ message: String) -> Self {
+        .failure(.error(statusCode: 400, reasonPhrase: "Bad Request", code: "bad_request", message: message))
+    }
+
+    static let payloadTooLarge = Self.failure(.error(
+        statusCode: 413,
+        reasonPhrase: "Payload Too Large",
+        code: "payload_too_large",
+        message: "Request exceeds maximum allowed size"
+    ))
+
+    static let requestTimeout = Self.failure(.error(
+        statusCode: 408,
+        reasonPhrase: "Request Timeout",
+        code: "request_timeout",
+        message: "Request timed out"
+    ))
 }
 
 // MARK: - Sidecar Server
@@ -415,11 +431,11 @@ actor SidecarServer {
     typealias ParentAliveChecker = @Sendable (pid_t) -> Bool
 
     private static let maxHeaderBytes = 16 * 1024
-    private static let maxBodyBytes = 64 * 1024
+    static let maxBodyBytes = 64 * 1024
     private static let maxHeaderCount = 64
     private static let maxChallengeLength = 512
     private static let clientSocketTimeoutSeconds = 5
-    private static let maxRequestReadDurationSeconds: Double = 5.0
+    static let maxRequestReadDurationSeconds: Double = 5.0
     static let maxConcurrentConnections = 32
 
     private static let singleValueSecurityHeaders: Set<String> = [
@@ -838,6 +854,46 @@ actor SidecarServer {
         return mediaType == "application/json"
     }
 
+    /// The response for a request a web page could have caused, or `nil` if it looks local.
+    nonisolated static func browserRequestRejection(_ request: SidecarHTTPRequest, boundPort: UInt16) -> SidecarHTTPResponse? {
+        // 1. Block browser CSRF: reject any request carrying an Origin header.
+        if request.headers["origin"] != nil {
+            return .error(
+                statusCode: 403,
+                reasonPhrase: "Forbidden",
+                code: "origin_not_allowed",
+                message: "Origin header is not permitted on local sidecar requests"
+            )
+        }
+        // Defense-in-depth: reject cross-site browser Fetch metadata headers.
+        if let secFetchSite = request.headers["sec-fetch-site"]?.lowercased(), secFetchSite != "none" {
+            return .error(
+                statusCode: 403,
+                reasonPhrase: "Forbidden",
+                code: "cross_site_forbidden",
+                message: "Browser cross-site requests are not permitted"
+            )
+        }
+        // 2. Block DNS rebinding: require Host strictly matching 127.0.0.1:<port> or localhost:<port>.
+        guard let hostHeader = request.headers["host"], !hostHeader.isEmpty else {
+            return .error(
+                statusCode: 400,
+                reasonPhrase: "Bad Request",
+                code: "missing_host",
+                message: "Host header is required"
+            )
+        }
+        guard isAllowedHostHeader(hostHeader, boundPort: boundPort) else {
+            return .error(
+                statusCode: 403,
+                reasonPhrase: "Forbidden",
+                code: "invalid_host",
+                message: "Host header must match loopback address and port"
+            )
+        }
+        return nil
+    }
+
     private nonisolated static func serveConnection(
         clientFD: Int32,
         server: SidecarServer,
@@ -857,82 +913,15 @@ actor SidecarServer {
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
-        let readResult = readHTTPRequest(from: clientFD, maxDurationSeconds: maxRequestReadDurationSeconds)
-        switch readResult {
+        switch readHTTPRequest(from: clientFD) {
         case .empty:
             return
-        case .badRequest(let msg):
-            let resp = SidecarHTTPResponse.error(
-                statusCode: 400,
-                reasonPhrase: "Bad Request",
-                code: "bad_request",
-                message: msg
-            )
-            writeAll(resp.serialize(), to: clientFD)
-            return
-        case .payloadTooLarge:
-            let resp = SidecarHTTPResponse.error(
-                statusCode: 413,
-                reasonPhrase: "Payload Too Large",
-                code: "payload_too_large",
-                message: "Request exceeds maximum allowed size"
-            )
-            writeAll(resp.serialize(), to: clientFD)
-            return
-        case .requestTimeout:
-            let resp = SidecarHTTPResponse.error(
-                statusCode: 408,
-                reasonPhrase: "Request Timeout",
-                code: "request_timeout",
-                message: "Request timed out"
-            )
-            writeAll(resp.serialize(), to: clientFD)
+        case .failure(let response):
+            writeAll(response.serialize(), to: clientFD)
             return
         case .request(let request):
-            // 1. Block browser CSRF: reject any request carrying an Origin header.
-            if request.headers["origin"] != nil {
-                let resp = SidecarHTTPResponse.error(
-                    statusCode: 403,
-                    reasonPhrase: "Forbidden",
-                    code: "origin_not_allowed",
-                    message: "Origin header is not permitted on local sidecar requests"
-                )
-                writeAll(resp.serialize(), to: clientFD)
-                return
-            }
-
-            // Defense-in-depth: reject cross-site browser Fetch metadata headers.
-            if let secFetchSite = request.headers["sec-fetch-site"]?.lowercased(),
-               secFetchSite != "none" {
-                let resp = SidecarHTTPResponse.error(
-                    statusCode: 403,
-                    reasonPhrase: "Forbidden",
-                    code: "cross_site_forbidden",
-                    message: "Browser cross-site requests are not permitted"
-                )
-                writeAll(resp.serialize(), to: clientFD)
-                return
-            }
-
-            // 2. Block DNS rebinding: require Host strictly matching 127.0.0.1:<port> or localhost:<port>.
-            guard let hostHeader = request.headers["host"], !hostHeader.isEmpty else {
-                let resp = SidecarHTTPResponse.error(
-                    statusCode: 400,
-                    reasonPhrase: "Bad Request",
-                    code: "missing_host",
-                    message: "Host header is required"
-                )
-                writeAll(resp.serialize(), to: clientFD)
-                return
-            }
-            guard isAllowedHostHeader(hostHeader, boundPort: boundPort) else {
-                let resp = SidecarHTTPResponse.error(
-                    statusCode: 403,
-                    reasonPhrase: "Forbidden",
-                    code: "invalid_host",
-                    message: "Host header must match loopback address and port"
-                )
-                writeAll(resp.serialize(), to: clientFD)
+            if let rejection = browserRequestRejection(request, boundPort: boundPort) {
+                writeAll(rejection.serialize(), to: clientFD)
                 return
             }
 
@@ -1343,10 +1332,12 @@ actor SidecarServer {
         return true
     }
 
-    private nonisolated static func readHTTPRequest(
+    /// Also used by `OwnerDesktopLoopbackTunnel`.
+    nonisolated static func readHTTPRequest(
         from fd: Int32,
-        maxDurationSeconds: Double = maxRequestReadDurationSeconds
-    ) -> HTTPReadResult {
+        maxDurationSeconds: Double = maxRequestReadDurationSeconds,
+        maxBodyBytes: Int = maxBodyBytes
+    ) -> SidecarHTTPReadResult {
         let deadline = ProcessInfo.processInfo.systemUptime + maxDurationSeconds
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
@@ -1507,7 +1498,7 @@ actor SidecarServer {
         ))
     }
 
-    private nonisolated static func writeAll(_ data: Data, to fd: Int32) {
+    nonisolated static func writeAll(_ data: Data, to fd: Int32) {
         data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
             var totalWritten = 0
@@ -1548,7 +1539,7 @@ private final class LockedBox<T>: @unchecked Sendable {
     }
 }
 
-private final class ConnectionLimiter: @unchecked Sendable {
+final class ConnectionLimiter: @unchecked Sendable {
     private let lock = NSLock()
     private let maxConcurrent: Int
     private var activeCount: Int = 0
