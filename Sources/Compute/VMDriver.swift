@@ -117,6 +117,20 @@ extension MacOSVMDriver {
     }
 }
 
+enum VMStorage {
+    /// Whether `path` is a file directly inside `workspace` that nothing else shares. The guest gets it
+    /// writable, so neither may be a link, and a second hard link would expose another file's contents.
+    static func isPrivateFile(_ path: String, in workspace: String) -> Bool {
+        var directory = stat()
+        var file = stat()
+        let url = URL(fileURLWithPath: path)
+        return !path.contains("/../") &&
+            url.deletingLastPathComponent().resolvingSymlinksInPath() == URL(fileURLWithPath: workspace).resolvingSymlinksInPath() &&
+            lstat(workspace, &directory) == 0 && directory.st_mode & S_IFMT == S_IFDIR &&
+            lstat(path, &file) == 0 && file.st_mode & S_IFMT == S_IFREG && file.st_nlink == 1
+    }
+}
+
 #if canImport(Virtualization) && arch(arm64)
 /// Delegate bridge notifying `VirtualizationFrameworkVMDriver` when a guest halts or stops
 /// with an error outside an explicit `stopVM` call so the userspace network bridge & relay
@@ -426,7 +440,7 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         platform.machineIdentifier = VZMacMachineIdentifier()
 
         guard let auxPath = instance.auxiliaryStoragePath,
-              Self.isRegularNonSymlinkFileInside(auxPath, workspace: instance.workspaceDirectory) else {
+              VMStorage.isPrivateFile(auxPath, in: instance.workspaceDirectory) else {
             throw MacOSVMError.invalidProfile(
                 "A cloned non-symlink auxiliary storage image (--aux-storage) inside the VM workspace is required to boot an installed macOS guest with Virtualization.framework"
             )
@@ -488,7 +502,7 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         config.memoryBalloonDevices = []
 
         // Ephemeral APFS-cloned disk storage (verify non-symlink regular file inside VM workspace)
-        guard Self.isRegularNonSymlinkFileInside(instance.ephemeralDiskPath, workspace: instance.workspaceDirectory) else {
+        guard VMStorage.isPrivateFile(instance.ephemeralDiskPath, in: instance.workspaceDirectory) else {
             throw MacOSVMError.invalidProfile("Ephemeral VM disk image must be a regular non-symlink file inside the VM workspace")
         }
         let diskURL = URL(fileURLWithPath: instance.ephemeralDiskPath)
@@ -551,16 +565,6 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         config.socketDevices = devicePlan.attachesGuestJobSocket ? [VZVirtioSocketDeviceConfiguration()] : []
 
         return (config, networkBridge)
-    }
-
-    private static func isRegularNonSymlinkFileInside(_ filePath: String, workspace: String) -> Bool {
-        var st = stat()
-        guard lstat(filePath, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-            return false
-        }
-        let resolvedWorkspace = URL(fileURLWithPath: workspace).standardizedFileURL.resolvingSymlinksInPath().path
-        let resolvedFile = URL(fileURLWithPath: filePath).standardizedFileURL.resolvingSymlinksInPath().path
-        return resolvedFile.hasPrefix(resolvedWorkspace + "/")
     }
 }
 #else

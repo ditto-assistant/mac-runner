@@ -346,6 +346,9 @@ enum ManagedDeviceAttestationVerifier {
             if evaluatedChain.count < 2 || anchorDERs.contains(leafDER) {
                 return fail("Strict production mode rejects self-signed leaf certificates; must chain to a distinct CA root")
             }
+            if isCACertificate(leaf) {
+                return fail("Strict production mode rejects a CA certificate as the device leaf")
+            }
         }
 
         // Explicitly verify validity period (notBefore <= evalDate <= notAfter) on every cert in the chain
@@ -472,7 +475,7 @@ enum ManagedDeviceAttestationVerifier {
         bindsHardwareIdentifier expected: String,
         subjectSummary: String?
     ) -> Bool {
-        if let subjectSummary, subjectSummary.localizedCaseInsensitiveContains(expected) {
+        if let subjectSummary, names(subjectSummary, identifier: expected) {
             return true
         }
         let keys: [CFString] = [kSecOIDX509V1SubjectName, kSecOIDSubjectAltName]
@@ -482,12 +485,19 @@ enum ManagedDeviceAttestationVerifier {
         return containsStructuredString(values, matching: expected)
     }
 
+    /// True when `identifier` appears as a whole word, so "XC02ABCD1234Y" does not name "C02ABCD1234".
+    static func names(_ text: String, identifier: String) -> Bool {
+        let boundary = "[\\p{L}\\p{N}_]"
+        let pattern = "(?<!\(boundary))\(NSRegularExpression.escapedPattern(for: identifier))(?!\(boundary))"
+        return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     private static func containsStructuredString(_ value: Any, matching needle: String) -> Bool {
         if let s = value as? String {
-            return s.localizedCaseInsensitiveContains(needle)
+            return names(s, identifier: needle)
         }
         if let d = value as? Data, let s = String(data: d, encoding: .utf8) {
-            return s.localizedCaseInsensitiveContains(needle)
+            return names(s, identifier: needle)
         }
         if let arr = value as? [Any] {
             return arr.contains { containsStructuredString($0, matching: needle) }
@@ -921,7 +931,7 @@ enum HostSecurityVerifier {
             attestationCertPath: mdmAttestationCertPath,
             pinnedRootCertPath: mdmPinnedRootCertPath,
             expectedHardwareIdentifier: expectedHardwareIdentifier,
-            strictProductionMode: mdmPinnedRootCertPath != nil
+            strictProductionMode: true
         )
         let seAvailable = SecureEnclave.isAvailable
         let seKeyBacked: Bool
@@ -1304,21 +1314,30 @@ enum HostSecurityVerifier {
         "com.apple.security.cs.allow-dyld-environment-variables",
         "com.apple.security.cs.disable-library-validation",
         "com.apple.security.cs.allow-unsigned-executable-memory",
+        "com.apple.security.cs.allow-jit",
+        "com.apple.security.cs.disable-executable-page-protection",
         "com.apple.security.cs.debugger"
     ]
+
+    /// Developer ID Application, or the Mac App Store.
+    static let releaseSigningRequirement = """
+        anchor apple generic and (certificate leaf[field.1.2.840.113635.100.6.1.9] exists or \
+        (certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists))
+        """
+
+    /// SHA-256 of the file at `path`, or `nil` unless it contains the code directory `code` runs from.
+    /// Both answers come from one read, so the file cannot be swapped in between.
+    static func sha256(ofFileAt path: String, containing code: RunningCode) -> String? {
+        guard let contents = try? readRegularFileSafely(atPath: path, maxBytes: 512 * 1024 * 1024),
+              code.isContained(in: contents) else { return nil }
+        return SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
+    }
 
     /// Detects whether any `DYLD_*` dynamic-linker injection variables exist in `environment`.
     static func hasInjectedDYLDEnvironment(
         _ environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Bool {
-        environment.keys.contains { key in
-            let upper = key.uppercased()
-            return upper == "DYLD_INSERT_LIBRARIES" ||
-                upper == "DYLD_FRAMEWORK_PATH" ||
-                upper == "DYLD_LIBRARY_PATH" ||
-                upper == "DYLD_FALLBACK_LIBRARY_PATH" ||
-                upper == "DYLD_IMAGE_SUFFIX"
-        }
+        environment.keys.contains { $0.uppercased().hasPrefix("DYLD_") }
     }
 
     static func checkCodeSignatureSelf(expectedTeamID: String? = nil) -> CodeSignaturePosture {
@@ -1370,7 +1389,13 @@ enum HostSecurityVerifier {
             }
         }
         let execPath = verifiedExecPath ?? currentExecutablePath()
-        let binaryDigest = execPath.flatMap { sha256OfFile(atPath: $0) }
+        // The file at this path may have been replaced since launch, so its hash only counts when it
+        // is the code the kernel is running.
+        let kernelCode = RunningCode.current()
+        let binaryDigest = execPath.flatMap { path in kernelCode.flatMap { sha256(ofFileAt: path, containing: $0) } }
+        if binaryDigest == nil {
+            errorMsg = errorMsg ?? "The executable on disk is not the code that is running; restart mac-runner"
+        }
 
         var infoDict: CFDictionary?
         let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSRequirementInformation | kSecCSDynamicInformation)
@@ -1418,17 +1443,23 @@ enum HostSecurityVerifier {
             }
         }
 
-        // Verify signing authority anchors to Apple (Developer ID / Apple signing chain)
-        // and optionally binds the leaf subject OU to expectedTeamID.
+        // The details above come from the file on disk; the kernel's flags describe this process.
+        if let kernelCode {
+            isHardened = isHardened && kernelCode.isHardenedRuntime
+            hasGetTaskAllow = hasGetTaskAllow || kernelCode.allowsTaskAccess
+        }
+
+        // Verify the signature is a Developer ID or App Store release, not a personal development
+        // certificate, and optionally bind the leaf subject OU to expectedTeamID.
         var authorityValid = false
         if isValid && !isAdHoc && hasCertificates, staticStatus == errSecSuccess, let sCode = staticCode {
             let reqString: String
             if let expectedTeamID,
                expectedTeamID.count == 10,
                expectedTeamID.utf8.allSatisfy({ ($0 >= 0x41 && $0 <= 0x5A) || ($0 >= 0x30 && $0 <= 0x39) }) {
-                reqString = "anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
+                reqString = releaseSigningRequirement + " and certificate leaf[subject.OU] = \"\(expectedTeamID)\""
             } else {
-                reqString = "anchor apple generic"
+                reqString = releaseSigningRequirement
             }
             var requirement: SecRequirement?
             if SecRequirementCreateWithString(reqString as CFString, SecCSFlags(), &requirement) == errSecSuccess,
@@ -1444,7 +1475,7 @@ enum HostSecurityVerifier {
         }
 
         return CodeSignaturePosture(
-            isValid: isValid,
+            isValid: isValid && binaryDigest != nil,
             isHardenedRuntime: isHardened,
             hasGetTaskAllow: hasGetTaskAllow,
             isAdHocSigned: isAdHoc,
@@ -1471,7 +1502,7 @@ enum HostSecurityVerifier {
         attestationCertPath: String? = nil,
         pinnedRootCertPath: String? = nil,
         expectedHardwareIdentifier: String? = nil,
-        strictProductionMode: Bool = false
+        strictProductionMode: Bool = true
     ) -> MDMPosture {
         let profiles = runTool("/usr/bin/profiles", arguments: ["status", "-type", "enrollment"])
         let out = profiles.output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1555,7 +1586,7 @@ enum HostSecurityVerifier {
     /// Computes SHA-256 of a regular file using `O_NOFOLLOW | O_CLOEXEC` and verifying `S_IFREG`
     /// so an attacker cannot swap the target path with a symlink or special device.
     static func sha256OfFile(atPath path: String) -> String? {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { return nil }
         defer { Darwin.close(fd) }
 
@@ -1583,7 +1614,7 @@ enum HostSecurityVerifier {
     /// Safely reads a bounded regular file with `O_NOFOLLOW | O_CLOEXEC` (rejects symlinks,
     /// FIFOs, device nodes, and oversized files).
     static func readRegularFileSafely(atPath path: String, maxBytes: Int) throws -> Data {
-        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES)
         }

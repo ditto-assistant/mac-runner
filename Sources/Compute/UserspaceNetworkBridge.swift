@@ -149,6 +149,7 @@ final class UserspacePacketFilter: @unchecked Sendable {
         offset += 2
 
         // Unwrap up to 2 802.1Q / 802.1ad VLAN tags so attackers cannot hide private traffic inside VLAN tags.
+        // Tagged IP traffic is then dropped below: the guest's network has no VLANs.
         var vlanTags = 0
         while etherType == 0x8100 || etherType == 0x88A8 {
             vlanTags += 1
@@ -162,6 +163,11 @@ final class UserspacePacketFilter: @unchecked Sendable {
         let dstMAC = Array(bytes[0..<6])
         let srcMAC = Array(bytes[6..<12])
 
+        func untagged(_ decision: UserspacePacketDecision) -> UserspacePacketDecision {
+            if vlanTags > 0, case .forwardToRelay = decision { return .drop(.unsupportedEtherType) }
+            return decision
+        }
+
         switch etherType {
         case 0x0806: // ARP
             return evaluateARP(bytes: bytes, offset: offset, srcMAC: srcMAC)
@@ -174,7 +180,7 @@ final class UserspacePacketFilter: @unchecked Sendable {
             if Self.isMulticastMAC(dstMAC) {
                 return .drop(.multicast)
             }
-            return evaluateIPv4(bytes: bytes, offset: offset, now: now)
+            return untagged(evaluateIPv4(bytes: bytes, offset: offset, now: now))
 
         case 0x86DD: // IPv6
             if Self.isBroadcastMAC(dstMAC) {
@@ -183,7 +189,7 @@ final class UserspacePacketFilter: @unchecked Sendable {
             if Self.isMulticastMAC(dstMAC) {
                 return .drop(.multicast)
             }
-            return evaluateIPv6(bytes: bytes, offset: offset, now: now)
+            return untagged(evaluateIPv6(bytes: bytes, offset: offset, now: now))
 
         default:
             return .drop(.unsupportedEtherType)
@@ -266,6 +272,8 @@ final class UserspacePacketFilter: @unchecked Sendable {
         let proto = bytes[offset + 9]
         let dstIP = Self.readUInt32BE(bytes, at: offset + 16)
 
+        // Options can reroute a packet (source routing) past the destination check below.
+        guard ihl == 20 else { return .drop(.unsupportedIPProtocol) }
         if let ipDrop = Self.classifyBlockedIPv4(dstIP) {
             return .drop(ipDrop)
         }
@@ -405,6 +413,48 @@ final class UserspacePacketFilter: @unchecked Sendable {
 
         default:
             return .drop(.unsupportedIPProtocol)
+        }
+    }
+
+    // MARK: - Inbound
+
+    /// Whether a frame from the relay may reach the guest. Only ordinary IP traffic from public
+    /// addresses may: nothing that could change the guest's routes, neighbors or DNS servers.
+    func permitsInbound(_ frame: Data) -> Bool {
+        let bytes = Array(frame)
+        guard bytes.count >= 34 else { return false }
+        switch Self.readUInt16BE(bytes, at: 12) {
+        case 0x0800:
+            let source = Self.readUInt32BE(bytes, at: 26)
+            let l4 = 14 + Int(bytes[14] & 0x0F) * 4
+            guard bytes[14] >> 4 == 4, l4 == 34 else { return false }
+            // Later fragments carry no ports, so nothing could check them. Guests cannot send any either.
+            guard Self.readUInt16BE(bytes, at: 20) & 0x3FFF == 0 else { return false }
+            guard Self.classifyBlockedIPv4(source) == nil else { return false }
+            let payload = Int(Self.readUInt16BE(bytes, at: 16)) - 20
+            guard payload <= bytes.count - l4 else { return false }
+            switch bytes[23] {
+            case 6: return payload >= 20
+            case 17: return payload >= 8
+            // ICMP: echo reply, destination unreachable and time exceeded, but no redirect or router advertisement.
+            case 1: return payload >= 8 && [0, 3, 11].contains(bytes[l4])
+            // Tunnels such as IP-in-IP and GRE would hide the real source.
+            default: return false
+            }
+        case 0x86DD:
+            guard bytes.count >= 54, bytes[14] >> 4 == 6 else { return false }
+            let source = Array(bytes[22..<38])
+            guard Self.classifyBlockedIPv6(source) == nil else { return false }
+            let payload = Int(Self.readUInt16BE(bytes, at: 18))
+            guard payload <= bytes.count - 54 else { return false }
+            switch bytes[20] {
+            case 6: return payload >= 20
+            case 17: return payload >= 8
+            case 58: return payload >= 8 && [1, 2, 3, 4, 129].contains(bytes[54])
+            default: return false
+            }
+        default:
+            return false
         }
     }
 
@@ -2046,7 +2096,7 @@ final class UserspaceNetworkBridge: @unchecked Sendable {
     /// over the host end of the `socketpair(2)`. Only counts successful socket writes.
     @discardableResult
     func deliverInboundRelayFrame(_ frame: Data) -> Bool {
-        guard frame.count >= 14, frame.count <= filter.config.maxFrameBytes else {
+        guard frame.count >= 14, frame.count <= filter.config.maxFrameBytes, filter.permitsInbound(frame) else {
             return false
         }
         lock.lock()
