@@ -1,6 +1,6 @@
 # Security Policy
 
-Mac Runner (`ditto-assistant/mac-runner`) enforces bidirectional, fail-closed security on Apple Silicon Macs—protecting both multi-tenant compute renters and Mac host operators—alongside isolated self-hosted GitHub Actions runner workflows.
+Mac Runner (`ditto-assistant/mac-runner`) runs self-hosted GitHub Actions runners on Apple Silicon Macs and can check and attest the state of the host. Running other people's work in isolation is a design in progress: **today it does not protect a renter from the Mac's operator, or an operator from a stranger's work.** See [what works today](docs/tier2-confidential-mac.md#what-works-today).
 
 ---
 
@@ -91,7 +91,7 @@ I agree to the Ditto Contributor License Agreement (v1).
 
 ## Architecture & In-Scope Security Boundaries
 
-Mac Runner's security architecture is documented in [`docs/tier2-confidential-mac.md`](docs/tier2-confidential-mac.md) and [`docs/security-audit-log.md`](docs/security-audit-log.md). Primary in-scope security surfaces include:
+Mac Runner's security architecture is documented in [`docs/tier2-confidential-mac.md`](docs/tier2-confidential-mac.md) and [`docs/security-audit-log.md`](docs/security-audit-log.md). Not every part of that design is connected yet; the first document lists what works today. Primary in-scope security surfaces include:
 
 - **Apple Silicon `Virtualization.framework` Tier 2 Isolation (`tier2` / `tier2-mdm`):** VM device lockdown (`VMDriver.swift`), zero host folder mounts / serial / framebuffer / HID / audio inspection surfaces, ephemeral APFS CoW disk cloning and `secureWipe` (`APFSCloneManager.swift`), and in-guest E2E X25519 + HKDF-SHA256 + ChaCha20-Poly1305 `ConfidentialSession` (`ConfidentialSession.swift`).
 - **2-VM Hardware Cap & Lease Concurrency:** Intra-process and cross-process enforcement of Apple Silicon's 2-concurrent-macOS-VM slot ceiling (`MacOSVMManager.swift`, `ComputeNode.swift`) and host CPU/RAM/disk/thermal guardrails (`HostGuardrails.swift`).

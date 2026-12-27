@@ -1,25 +1,40 @@
 # Tier 2 Confidential Bidirectional Security on Apple Silicon
 
-`mac-runner` enforces bidirectional, fail-closed security on Apple Silicon Macs so that:
+This document describes the design for running other people's work on a Mac. The goal is that:
 
-- **Operators cannot inspect or tamper with renter workloads** ("Operators can't fuck with renters")
-- **Renters cannot escape into the host, scan the operator's LAN, or abuse the operator's IP** ("Renters can't fuck with operators")
+- operators cannot inspect or tamper with a renter's work;
+- renters cannot reach the host, the operator's local network or the operator's IP address.
+
+**`mac-runner` does not meet this goal today. Do not run a stranger's work with it, and do not send work you need to keep private to someone else's Mac.**
+
+## What works today
+
+| Part | State |
+|---|---|
+| Checks of the host (SIP, sealed system volume, boot security, signed binary) and Secure Enclave attestation | Working. They describe the host. They do not isolate a job. |
+| Compute worker with `--driver sandboxed-workspace` | Runs jobs in a macOS sandbox under the operator's own login. The operator can read and change them. |
+| Compute worker with `--driver virtualization` | Can start a VM, but cannot run a job inside it yet. |
+| Encrypted session between a renter and a guest VM (`ConfidentialSession.swift`) | Code only. No worker uses it. |
+| Encrypted storage inside the guest (`ConfidentialGuestBootstrap`) | Code only. No worker uses it. |
+| Tier 2 leases (`LeaseManager.requestLease`) | Code only. No command, sidecar endpoint or worker starts one. |
+
+The rest of this document describes the design, including the parts that are not connected yet.
 
 This architecture is org-agnostic and 100% backward-compatible with existing GitHub Actions runner workflows (`tier1` remains the default when no confidential tier is configured).
 
 ---
 
-## 1. Bidirectional Threat Model & Honest Apple Silicon Hardware Boundaries
+## 1. Threat Model & Apple Silicon Hardware Boundaries
 
 ### Security Tiers
 
 | Tier | Config / CLI Value | Admission Gates | Intended Deployment |
 |---|---|---|---|
-| **Tier 1 (Standard)** | `tier1` (`1`) | APFS CoW ephemeral VMs, zero host folder mounts, zero clipboard sharing, `pf` RFC1918/CGNAT/multicast/link-local/mDNS blocking, 2-VM Apple Silicon slot ceiling. | Self-hosted CI runners & trusted compute. |
-| **Tier 2 (Confidential)** | `tier2` (`2`) | All Tier 1 controls **plus** SIP strictly enabled (`csr_get_active_config == 0`), SSV sealed root snapshot, Full Security boot policy (explicit fail on Reduced/Permissive), valid Developer ID + Hardened Runtime (`get-task-allow` absent/false), `PT_DENY_ATTACH` + `P_TRACED` anti-tamper, Secure Enclave P-256 attestation key, zero host inspection surfaces (no serial console logs, no framebuffer/HID/audio capture), in-guest encrypted RAM scratch volume, in-guest E2E X25519+ChaCha20-Poly1305 tunnel, zeroizing `secureWipe` on teardown. | Multi-tenant confidential Mac compute nodes. |
-| **Tier 2 Strict (MDM)** | `tier2-mdm` (`2-mdm`) | All Tier 2 Confidential controls **plus** Apple Business Manager (ABM) / ADE supervision, valid Apple Enterprise / Managed Device Attestation (ACME) X.509 certificate chain, and pinned Developer ID Team ID. | Managed colocation / datacenter Mac Mini fleets. |
+| **Tier 1 (Standard)** | `tier1` (`1`) | APFS CoW ephemeral VMs, zero host folder mounts, zero clipboard sharing, `pf` RFC1918/CGNAT/multicast/link-local/mDNS blocking, 2-VM Apple Silicon slot ceiling. | Self-hosted CI runners & trusted compute. The VM and `pf` parts apply to VMs, which cannot run worker jobs yet. |
+| **Tier 2 (Confidential)** | `tier2` (`2`) | All Tier 1 controls **plus** SIP strictly enabled (`csr_get_active_config == 0`), SSV sealed root snapshot, Full Security boot policy (explicit fail on Reduced/Permissive), valid Developer ID + Hardened Runtime (`get-task-allow` absent/false), `PT_DENY_ATTACH` + `P_TRACED` anti-tamper, Secure Enclave P-256 attestation key, zero host inspection surfaces (no serial console logs, no framebuffer/HID/audio capture), in-guest encrypted RAM scratch volume, in-guest E2E X25519+ChaCha20-Poly1305 tunnel, zeroizing `secureWipe` on teardown. | Intended for multi-tenant nodes. Not ready for that use: see "What works today". |
+| **Tier 2 Strict (MDM)** | `tier2-mdm` (`2-mdm`) | All Tier 2 Confidential controls **plus** Apple Business Manager (ABM) / ADE supervision, valid Apple Enterprise / Managed Device Attestation (ACME) X.509 certificate chain, and pinned Developer ID Team ID. | Intended for managed colocation fleets. Not ready for multi-tenant use: see "What works today". |
 
-### Protections Enforced
+### Protections in the Design
 
 1. **Protecting Renters from Operators:**
    - **Host OS Integrity (`HostSecurityVerifier`):** Direct Darwin kernel `csr_get_active_config` (`== 0`, zero relaxed CSR bits) cross-checked with `csrutil status`, `csrutil authenticated-root status` + sealed read-only APFS root snapshot check, and IOKit `IODeviceTree:/chosen` / `bputil -d` boot security inspection.
@@ -40,7 +55,7 @@ Unlike AMD SEV-SNP or Intel TDX, Apple Silicon does **not** currently expose har
 
 - A **physically present attacker with unrestricted Recovery Mode access** could reboot a standalone, unmanaged Mac, downgrade boot security to Permissive, disable SIP, or replace the `mac-runner` binary.
 - **How Tier 2 mitigates this honestly:**
-  - Any downgrade of SIP, SSV, Boot Security, or Hardened Runtime is **cryptographically attested** in the Secure Enclave-signed `AttestationReport` and rejected fail-closed by `LeaseManager` and `Tier2AttestationVerifier`.
+  - Any downgrade of SIP, SSV, Boot Security, or Hardened Runtime is **cryptographically attested** in the Secure Enclave-signed `AttestationReport` and rejected by `Tier2AttestationVerifier`. `LeaseManager` has the same check, but nothing starts leases through it yet.
   - In **Tier 2 Strict MDM** (`tier2-mdm`), **Apple Business Manager (ABM) + MDM + Recovery Lock** prevents physical/local operators from entering macOS Recovery or altering LocalPolicy without the MDM-escrowed Recovery Lock password, and **Apple Managed Device Attestation (ACME)** cryptographically binds the device's Secure Enclave hardware identity to the MDM certificate chain.
 - **Local Development Escape Hatch:** `LeaseManager` supports an explicit `allowUnverifiedLocalDev` flag strictly for local development/testing. Every receipt and attestation report produced under this flag is permanently stamped `"devOverride": true` and **unconditionally rejected** by `Tier2AttestationVerifier`.
 
@@ -77,7 +92,7 @@ For a Mac to pass `mac-runner security-check --tier 2`, the running `mac-runner`
 
 ## 3. ABM + MDM + Recovery Lock + Managed Device Attestation Provisioning (Colo Mac Minis)
 
-To operate colocation Mac Minis at **`tier2-mdm`** (`SecurityTier.tier2StrictMDM`):
+The planned setup for colocation Mac Minis at **`tier2-mdm`** (`SecurityTier.tier2StrictMDM`). The security check and the config file work today. Running strangers' work this way does not, and the compute worker does not use the WireGuard tunnel below:
 
 1. **Apple Business Manager (ABM) Enrollment:**
    - Purchase Mac Minis through Apple Business / Authorized Reseller linked to your ABM Organization ID (or enroll via Apple Configurator for Apple Silicon).
@@ -114,7 +129,7 @@ To operate colocation Mac Minis at **`tier2-mdm`** (`SecurityTier.tier2StrictMDM
 
 ## 4. Validator Verification Flow (`ditto-subnet` Integration)
 
-Before dispatching a confidential lease to a Mac compute node, a validator or renter performs the following challenge-response verification:
+The design for checking a Mac before sending it a confidential lease. Steps 1 to 4 work today. Step 5 does not.
 
 1. **Issue Fresh Challenge Nonce:** Generate a cryptographically random 128-bit+ `challengeNonce`.
 2. **Request Signed Attestation:** The node runs `mac-runner attest --challenge <nonce> --tier 2 --json` (or calls `ComputeNode.probe(challengeNonce:)`), returning a Secure Enclave-signed `AttestationReport` containing:
@@ -143,4 +158,4 @@ Before dispatching a confidential lease to a Mac compute node, a validator or re
    }
    ```
 4. **Independent Re-Evaluation:** `Tier2AttestationVerifier` **never** blindly trusts `report.payload.tier2Eligible`. It verifies the ECDSA-P256-SHA256 signature, binds `nodeId` to the public key fingerprint, validates timestamp freshness and challenge nonce, rejects `devOverride == true`, confirms `keyBacking == .secureEnclave`, checks `runnerBinarySHA256` against the allowlist, and independently re-runs every SIP/SSV/Boot/Hardened-Runtime/anti-tamper/MDM gate on the signed `hostSecurityPosture`.
-5. **Establish In-Guest E2E Session:** Once admitted, the guest VM emits a `ConfidentialGuestHandshake` from inside guest RAM; the tenant responds with `ConfidentialTenantHandshake` and exchanges all workload secrets/payloads/outputs inside ChaCha20-Poly1305 `ConfidentialEnvelope`s that the host can only forward blindly.
+5. **Establish In-Guest E2E Session (not connected yet):** Once admitted, the guest VM would emit a `ConfidentialGuestHandshake` from inside guest RAM; the tenant would respond with `ConfidentialTenantHandshake` and exchange all workload secrets/payloads/outputs inside ChaCha20-Poly1305 `ConfidentialEnvelope`s that the host can only forward blindly.
