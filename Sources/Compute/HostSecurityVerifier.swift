@@ -513,8 +513,9 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
     var secureEnclaveAvailable: Bool
     var secureEnclaveKeyBacked: Bool
     var vmLockdownCompliant: Bool
-    /// Where this process runs jobs.
-    var jobIsolation: JobIsolation
+    /// Where this process runs jobs. `nil` when an older or newer runner did not say in a way
+    /// we understand, which counts as not isolated.
+    var jobIsolation: JobIsolation?
     /// True only when `VZFileHandleNetworkDeviceAttachment` userspace isolation is enforced
     /// and host `vmnet` NAT (`VZNATNetworkDeviceAttachment`) is disabled.
     var userspaceNetworkIsolated: Bool
@@ -552,7 +553,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool,
-        jobIsolation: JobIsolation = .noJobs,
+        jobIsolation: JobIsolation?,
         userspaceNetworkIsolated: Bool = false,
         egressRelayEnforced: Bool = false,
         egressPolicy: EgressPolicy = .dittoRelay,
@@ -607,7 +608,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable = try c.decode(Bool.self, forKey: .secureEnclaveAvailable)
         secureEnclaveKeyBacked = try c.decode(Bool.self, forKey: .secureEnclaveKeyBacked)
         vmLockdownCompliant = try c.decode(Bool.self, forKey: .vmLockdownCompliant)
-        jobIsolation = try c.decodeIfPresent(JobIsolation.self, forKey: .jobIsolation) ?? .noJobs
+        jobIsolation = (try? c.decodeIfPresent(JobIsolation.self, forKey: .jobIsolation)) ?? nil
         userspaceNetworkIsolated = try c.decodeIfPresent(Bool.self, forKey: .userspaceNetworkIsolated) ?? false
         egressRelayEnforced = try c.decodeIfPresent(Bool.self, forKey: .egressRelayEnforced) ?? false
         egressPolicy = try c.decodeIfPresent(EgressPolicy.self, forKey: .egressPolicy) ?? .dittoRelay
@@ -663,6 +664,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             mdm: mdm,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            jobIsolation: jobIsolation,
             targetTier: targetTier,
             expectedTeamID: expectedTeamID
         )
@@ -682,6 +684,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         mdm: MDMPosture,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool,
+        jobIsolation: JobIsolation?,
         targetTier: SecurityTier,
         expectedTeamID: String? = nil
     ) -> [String] {
@@ -752,6 +755,9 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         if !vmLockdownCompliant {
             reasons.append("vm-tier2-lockdown-not-enforced")
         }
+        if jobIsolation != .virtualMachine {
+            reasons.append("job-isolation-not-virtual-machine:\(jobIsolation?.rawValue ?? "unstated")")
+        }
 
         // Optional Team ID pinning (required in tier2StrictMDM, optional in tier2Confidential if configured)
         if let expectedTeamID, !expectedTeamID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -792,7 +798,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         mdm: MDMPosture,
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
-        vmLockdownCompliant: Bool = true,
+        vmLockdownCompliant claimedLockdown: Bool = false,
         jobIsolation: JobIsolation = .noJobs,
         userspaceNetworkIsolated: Bool = false,
         egressRelayEnforced: Bool = false,
@@ -801,6 +807,8 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         seatbeltSandboxActive: Bool = false,
         expectedTeamID: String? = nil
     ) -> HostSecurityPosture {
+        // Lockdown describes the VMs that jobs run in, so it means nothing without them.
+        let vmLockdownCompliant = claimedLockdown && jobIsolation == .virtualMachine
         let tier2Reasons = computeBlockingReasons(
             sip: sip,
             ssv: ssv,
@@ -810,6 +818,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             mdm: mdm,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            jobIsolation: jobIsolation,
             targetTier: .tier2Confidential,
             expectedTeamID: expectedTeamID
         )
@@ -822,6 +831,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             mdm: mdm,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            jobIsolation: jobIsolation,
             targetTier: .tier2StrictMDM,
             expectedTeamID: expectedTeamID
         )
@@ -874,6 +884,8 @@ enum JobIsolation: String, Codable, Sendable, Equatable, CaseIterable {
     /// Jobs run under the worker's own login inside a Seatbelt profile. The operator can read
     /// and change them.
     case osSandbox = "os-sandbox"
+    /// Jobs can see and control the owner's desktop.
+    case ownerDesktop = "owner-desktop"
     /// This process runs no jobs.
     case noJobs = "none"
 }
@@ -930,7 +942,8 @@ enum HostSecurityVerifier {
             effectiveNetPolicy = .egressTunnelDefault
         }
 
-        let userspaceNetIsolated = (effectiveNetPolicy.attachmentKind == .userspaceFileHandle)
+        let userspaceNetIsolated = jobIsolation == .virtualMachine
+            && effectiveNetPolicy.attachmentKind == .userspaceFileHandle
         let relayEnforced = userspaceNetIsolated &&
             effectiveNetPolicy.mode == .egressTunnel &&
             effectiveNetPolicy.egressPolicy == .dittoRelay &&
@@ -950,8 +963,7 @@ enum HostSecurityVerifier {
             mdm: mdm,
             secureEnclaveAvailable: seAvailable,
             secureEnclaveKeyBacked: seKeyBacked,
-            vmLockdownCompliant: jobIsolation == .virtualMachine && vmPolicyLockedDown
-                && effectiveNetPolicy.attachmentKind != .hostNAT,
+            vmLockdownCompliant: vmPolicyLockedDown && effectiveNetPolicy.attachmentKind != .hostNAT,
             jobIsolation: jobIsolation,
             userspaceNetworkIsolated: userspaceNetIsolated,
             egressRelayEnforced: relayEnforced,

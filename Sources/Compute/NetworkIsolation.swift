@@ -399,6 +399,9 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
 
     func validate() throws {
         try egressPolicy.validateForCurrentRuntime()
+        guard egressPolicy != .noNetwork || mode == .none else {
+            throw MacOSVMError.networkIsolationFailed("egress_policy 'none' requires VM network mode 'none'")
+        }
         guard EgressTunnelConfig.isValidInterfaceName(guestBridgeInterface) else {
             throw MacOSVMError.networkIsolationFailed("Invalid guest bridge interface '\(guestBridgeInterface)'")
         }

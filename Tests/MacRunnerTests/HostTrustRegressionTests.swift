@@ -291,7 +291,7 @@ final class HostTrustRegressionTests: XCTestCase {
 
         let virtualized = try await makeDaemon(driver: .virtualization).collectLivePosture()
         XCTAssertEqual(posture.jobIsolation, .osSandbox)
-        // No base image is configured, so no job could run in a VM.
+        // VMs boot, but nothing can run a job inside one yet.
         XCTAssertEqual(virtualized.jobIsolation, .noJobs)
         XCTAssertFalse(virtualized.vmLockdownCompliant)
         XCTAssertFalse(virtualized.userspaceNetworkIsolated)
@@ -343,15 +343,47 @@ final class HostTrustRegressionTests: XCTestCase {
         XCTAssertFalse(accepted(["--access-policy", "public_pool"]))
         XCTAssertFalse(EgressPolicy.noNetwork.isCurrentlyAuthorized)
 
-        // Jobs can write inside the lease root, so the identity key must never live there.
-        for keyDir in ["/tmp/mc-leases", "/tmp/mc-leases/key", "/tmp/mc-leases/../mc-leases/key", "/tmp"] {
-            XCTAssertFalse(accepted([
-                "--driver", "sandboxed-workspace", "--lease-root", "/tmp/mc-leases", "--attestation-dir", keyDir
-            ]), keyDir)
+        XCTAssertFalse(accepted(["--driver", "sandboxed-workspace", "--self-test-relay"]))
+        XCTAssertTrue(accepted(["--driver", "sandboxed-workspace", "--use-host-identity"]))
+        XCTAssertFalse(accepted(["--driver", "sandboxed-workspace", "--use-host-identity", "--sandbox"]))
+
+        XCTAssertThrowsError(try VMNetworkPolicy(mode: .isolated, egressPolicy: .noNetwork).validate())
+        XCTAssertThrowsError(try VMNetworkPolicy(mode: .egressTunnel, egressPolicy: .noNetwork).validate())
+        XCTAssertNoThrow(try VMNetworkPolicy(mode: .none, egressPolicy: .noNetwork).validate())
+    }
+
+    func testTier2NeedsAStatedVirtualMachine() throws {
+        let host = HostSecurityVerifier.collectPosture(jobIsolation: .virtualMachine)
+        func reasons(_ change: (inout HostSecurityPosture) -> Void) -> [String] {
+            var posture = host
+            change(&posture)
+            return posture.blockingReasons(for: .tier2Confidential)
         }
-        XCTAssertTrue(accepted([
-            "--driver", "sandboxed-workspace", "--lease-root", "/tmp/mc-leases", "--attestation-dir", "/tmp/mc-key"
-        ]))
+        let prefix = "job-isolation-not-virtual-machine"
+        XCTAssertFalse(reasons { _ in }.contains { $0.hasPrefix(prefix) })
+        for isolation in [JobIsolation.osSandbox, .ownerDesktop, .noJobs, nil] {
+            // Claiming lockdown does not help a posture that says jobs run elsewhere.
+            let found = reasons { $0.jobIsolation = isolation; $0.vmLockdownCompliant = true }
+            XCTAssertTrue(found.contains { $0.hasPrefix(prefix) }, String(describing: isolation))
+        }
+    }
+
+    func testAttestationsWithoutJobIsolationStillVerifyAndUnknownValuesAreNotTrusted() throws {
+        var posture = HostSecurityVerifier.collectPosture()
+        posture.jobIsolation = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try encoder.encode(posture)
+        XCTAssertFalse(try XCTUnwrap(String(data: old, encoding: .utf8)).contains("jobIsolation"))
+        XCTAssertEqual(try encoder.encode(decoder.decode(HostSecurityPosture.self, from: old)), old)
+
+        posture.jobIsolation = .virtualMachine
+        let future = try XCTUnwrap(String(data: encoder.encode(posture), encoding: .utf8))
+            .replacingOccurrences(of: "virtual-machine", with: "something-new")
+        XCTAssertNil(try decoder.decode(HostSecurityPosture.self, from: Data(future.utf8)).jobIsolation)
     }
 
     func testIdentityKeyDirectoryIsOutsideLeaseRoot() {

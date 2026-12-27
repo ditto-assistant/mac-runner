@@ -677,7 +677,8 @@ struct WorkerCommand: Equatable {
     var vmBaseImagePath: String?
     var vmHardwareModelPath: String?
     var vmAuxStoragePath: String?
-    var attestationDirectory: String?
+    /// Use the sidecar's node identity instead of one kept beside the lease root.
+    var useHostIdentity: Bool = false
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
@@ -689,7 +690,7 @@ struct WorkerCommand: Equatable {
                                                       [--vm-base-image <path>] [--vm-hardware-model <path>] [--vm-aux-storage <path>]
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
-                                                      [--attestation-dir <path>]
+                                                      [--use-host-identity]
                                                       [--relay-ca-cert <path>]
                                                       [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
                                                       [--max-slots <1|2>] [--ready-file <path>]
@@ -724,7 +725,8 @@ struct WorkerCommand: Equatable {
         var vmBaseImagePath: String?
         var vmHardwareModelPath: String?
         var vmAuxStoragePath: String?
-        var attestationDirectory: String?
+        /// Use the sidecar's node identity instead of one kept beside the lease root.
+    var useHostIdentity: Bool = false
 
         var i = 0
         while i < args.count {
@@ -781,12 +783,9 @@ struct WorkerCommand: Equatable {
                 }
                 leaseRoot = args[i + 1]
                 i += 2
-            case "--attestation-dir":
-                guard i + 1 < args.count, args[i + 1].hasPrefix("/") else {
-                    return .failure(.message("--attestation-dir requires an absolute directory path"))
-                }
-                attestationDirectory = args[i + 1]
-                i += 2
+            case "--use-host-identity":
+                useHostIdentity = true
+                i += 1
             case "--egress-relay":
                 guard i + 1 < args.count else {
                     return .failure(.message("--egress-relay requires host:port"))
@@ -901,17 +900,16 @@ struct WorkerCommand: Equatable {
             return .failure(.message(WorkerDaemon.publicPoolDriverMessage))
         }
         if egressPolicy == .noNetwork,
-           accessPolicy != .ownerOnly || driver != .sandboxedWorkspace || enableDesktop {
+           accessPolicy != .ownerOnly || driver != .sandboxedWorkspace || enableDesktop || selfTestRelay {
             return .failure(.message(WorkerDaemon.noNetworkPolicyMessage))
         }
-        if let attestationDirectory {
-            // Jobs can read their own lease directory, so the identity key must stay outside it.
-            let root = URL(fileURLWithPath: leaseRoot, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path
-            let keyDir = URL(fileURLWithPath: attestationDirectory, isDirectory: true)
-                .standardizedFileURL.resolvingSymlinksInPath().path
-            guard keyDir != root, !keyDir.hasPrefix(root + "/"), !root.hasPrefix(keyDir + "/") else {
-                return .failure(.message("--attestation-dir must be separate from --lease-root"))
-            }
+        // The host identity lives under /Users, which every job profile and the outer sandbox deny.
+        if useHostIdentity, sandbox {
+            return .failure(.message("--use-host-identity cannot be combined with --sandbox"))
+        }
+        if useHostIdentity, !WorkerSandbox.canonicalPath(HardwareAttestationService.defaultStorageDirectory().path)
+            .hasPrefix("/Users/") {
+            return .failure(.message("--use-host-identity requires a home directory under /Users"))
         }
         if accessPolicy == .publicPool, sandboxProfilePath != nil {
             return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
@@ -949,7 +947,7 @@ struct WorkerCommand: Equatable {
             vmBaseImagePath: vmBaseImagePath,
             vmHardwareModelPath: vmHardwareModelPath,
             vmAuxStoragePath: vmAuxStoragePath,
-            attestationDirectory: attestationDirectory
+            useHostIdentity: useHostIdentity
         ))
     }
 
@@ -971,7 +969,7 @@ struct WorkerCommand: Equatable {
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath,
             relayTLSCACertPath: relayTLSCACertPath,
-            attestationStorageDirectory: attestationDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) },
+            attestationStorageDirectory: useHostIdentity ? HardwareAttestationService.defaultStorageDirectory() : nil,
             enableDesktop: enableDesktop,
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,

@@ -2063,7 +2063,8 @@ actor WorkerDaemon {
         }
 
         guard config.egressPolicy != .noNetwork
-            || (config.accessPolicy == .ownerOnly && config.driver == .sandboxedWorkspace && !config.enableDesktop) else {
+            || (config.accessPolicy == .ownerOnly && config.driver == .sandboxedWorkspace
+                && !config.enableDesktop && !config.selfTestRelay) else {
             throw WorkerDaemonError.driverError(Self.noNetworkPolicyMessage)
         }
 
@@ -2072,12 +2073,12 @@ actor WorkerDaemon {
 
         let attestDir = config.attestationStorageDirectory
             ?? Self.defaultAttestationDirectory(leaseRoot: config.leaseRoot)
-        if config.attestationStorageDirectory == nil {
+        let legacyKeyDir = URL(fileURLWithPath: config.leaseRoot, isDirectory: true)
+            .appendingPathComponent(".attestation")
+        if attestDir.standardizedFileURL.path != legacyKeyDir.standardizedFileURL.path {
             // Earlier versions kept the identity key inside the lease root, where jobs could read it.
             // Delete it rather than migrate it: a key that may have been copied must not stay in use.
-            try? FileManager.default.removeItem(
-                at: URL(fileURLWithPath: config.leaseRoot, isDirectory: true).appendingPathComponent(".attestation")
-            )
+            try? FileManager.default.removeItem(at: legacyKeyDir)
         }
         self.attestationService = attestationService ?? HardwareAttestationService(
             storageDirectory: attestDir,
@@ -2144,7 +2145,7 @@ actor WorkerDaemon {
         "--access-policy public_pool requires --driver virtualization (sandboxed-workspace has no VM isolation between tenants)"
 
     static let noNetworkPolicyMessage =
-        "--egress-policy none requires --access-policy owner_only and --driver sandboxed-workspace, without --enable-desktop"
+        "--egress-policy none requires --access-policy owner_only and --driver sandboxed-workspace, without --enable-desktop or --self-test-relay"
 
     /// Why an `owner_only` worker must refuse `job`, or `nil` when it may run.
     /// The backend already enforces this. A sandboxed job is not isolated from this Mac's owner,
@@ -2239,8 +2240,16 @@ actor WorkerDaemon {
             throw WorkerDaemonError.decodingError(path: "/api/v5/mac-compute/enroll", detail: "Empty node.id")
         }
         self.nodeId = enrolledNodeId
-        self.ownerUserId = enrollResp.node.ownerUserId
+        self.ownerUserId = enrollResp.node.ownerUserId?.trimmingCharacters(in: .whitespacesAndNewlines)
         logger("[mac-runner worker] enrolled nodeId=\(enrolledNodeId) accessPolicy=\(enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue)")
+
+        // Refuse before going active if the backend did not confirm our policies and the owner.
+        do {
+            try checkEnrollment(enrollResp.node)
+        } catch {
+            await shutdown(reason: "enrollment_policy_mismatch")
+            throw error
+        }
 
         // If backend starts newly enrolled nodes in `registered` status, send an immediate
         // activation heartbeat so `/egress-session` and `/jobs/poll` see `status == "active"`.
@@ -2260,38 +2269,6 @@ actor WorkerDaemon {
             throw error
         }
 
-        // 4b. Fail-closed check against backend-assigned access policy BEFORE starting
-        // interactive desktop or entering the job poll loop. If the control plane assigns a
-        // different access policy than configured (e.g. downgrades owner_only to public_pool),
-        // refuse to proceed.
-        let effectiveAccessPolicy = enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue
-        let effectiveEgressPolicy = enrollResp.node.egressPolicy ?? config.egressPolicy.rawValue
-
-        if effectiveAccessPolicy != config.accessPolicy.rawValue {
-            await teardownTransport()
-            if config.enableDesktop || desktopController != nil {
-                throw OwnerDesktopError.forbiddenInPublicPool(
-                    "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)' (expected '\(config.accessPolicy.rawValue)'); refusing to enable interactive desktop"
-                )
-            }
-            throw WorkerDaemonError.driverError(
-                "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)' but worker configured '\(config.accessPolicy.rawValue)'; refusing to proceed"
-            )
-        }
-        if effectiveEgressPolicy != config.egressPolicy.rawValue {
-            await teardownTransport()
-            throw WorkerDaemonError.driverError(
-                "Backend enrollment assigned egress_policy='\(effectiveEgressPolicy)' but worker configured '\(config.egressPolicy.rawValue)'; refusing to proceed"
-            )
-        }
-        if (config.enableDesktop || desktopController != nil) &&
-            effectiveAccessPolicy != WorkerAccessPolicy.ownerOnly.rawValue {
-            await teardownTransport()
-            throw OwnerDesktopError.forbiddenInPublicPool(
-                "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)'; refusing to enable interactive desktop"
-            )
-        }
-
         // 4c. If explicit opt-in `owner_only` Interactive Desktop is enabled, start the
         // authenticated loopback-only (127.0.0.1) desktop tunnel after relay authentication.
         var desktopTunnelPort: UInt16?
@@ -2309,12 +2286,12 @@ actor WorkerDaemon {
 
         let ready = WorkerReadyStatus(
             nodeId: enrolledNodeId,
-            accessPolicy: effectiveAccessPolicy,
-            egressPolicy: effectiveEgressPolicy,
+            accessPolicy: config.accessPolicy.rawValue,
+            egressPolicy: config.egressPolicy.rawValue,
             relayConnected: bridge?.isRelayConfiguredAndConnected == true,
             relayEgressIp: relayEgressIp,
             sandboxed: WorkerSandbox.isCurrentProcessSandboxed(),
-            desktopEnabled: config.enableDesktop && effectiveAccessPolicy == WorkerAccessPolicy.ownerOnly.rawValue,
+            desktopEnabled: config.enableDesktop,
             desktopTunnelPort: desktopTunnelPort,
             pid: getpid()
         )
@@ -2453,19 +2430,35 @@ actor WorkerDaemon {
         await teardownTransport()
     }
 
+    private func checkEnrollment(_ node: MacComputeNodeView) throws {
+        let assignedAccess = node.accessPolicy ?? "unstated"
+        guard assignedAccess == config.accessPolicy.rawValue else {
+            let detail = "Backend enrollment assigned access_policy='\(assignedAccess)' (expected '\(config.accessPolicy.rawValue)')"
+            if config.enableDesktop || desktopController != nil {
+                throw OwnerDesktopError.forbiddenInPublicPool("\(detail); refusing to enable interactive desktop")
+            }
+            throw WorkerDaemonError.driverError("\(detail); refusing to proceed")
+        }
+        let assignedEgress = node.egressPolicy ?? "unstated"
+        guard assignedEgress == config.egressPolicy.rawValue else {
+            throw WorkerDaemonError.driverError(
+                "Backend enrollment assigned egress_policy='\(assignedEgress)' (expected '\(config.egressPolicy.rawValue)'); refusing to proceed"
+            )
+        }
+        guard config.accessPolicy != .ownerOnly || ownerUserId?.isEmpty == false else {
+            throw WorkerDaemonError.driverError("Backend did not say which account owns this node; refusing to proceed")
+        }
+    }
+
     // MARK: - Attestation & Posture
 
-    /// Where this worker's jobs run. The virtualization driver refuses every job without a base
-    /// image, so it claims a virtual machine only when it can boot one.
+    /// Where this worker's jobs run. The virtualization driver can boot a VM but has no channel to
+    /// run a job inside it, so it claims no isolation until it does.
     var jobIsolation: JobIsolation {
+        if config.enableDesktop { return .ownerDesktop }
         switch config.driver {
-        case .sandboxedWorkspace:
-            return .osSandbox
-        case .virtualization:
-            guard let image = config.vmBaseImagePath else { return .noJobs }
-            var isDirectory: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory)
-            return exists && !isDirectory.boolValue ? .virtualMachine : .noJobs
+        case .sandboxedWorkspace: return .osSandbox
+        case .virtualization: return .noJobs
         }
     }
 

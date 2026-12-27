@@ -133,6 +133,7 @@ final class SecurityRedTeamTests: XCTestCase {
             secureEnclaveAvailable: true,
             secureEnclaveKeyBacked: seKeyBacked,
             vmLockdownCompliant: true,
+            jobIsolation: .virtualMachine,
             expectedTeamID: teamID
         )
     }
