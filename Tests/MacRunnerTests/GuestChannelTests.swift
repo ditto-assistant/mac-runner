@@ -319,6 +319,24 @@ final class GuestChannelTests: XCTestCase {
         }
     }
 
+    /// Cancelling the task that starts a VM must not leave the VM, or wait for its time limit.
+    func testCancellingAStartRemovesItsVM() async throws {
+        let (executor, root) = try makeExecutor(guestJobs: true, agent: nil, startTimeout: .seconds(20))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let startJob = job("start_vm")
+        let start = Task { await executor.execute(job: startJob) }
+        try await Task.sleep(for: .milliseconds(300))
+        let began = Date()
+        start.cancel()
+        let got = await start.value
+        XCTAssertEqual(got.status, "failed")
+        XCTAssertLessThan(Date().timeIntervalSince(began), 5)
+        let count = await executor.activeLeaseCount
+        XCTAssertEqual(count, 0)
+        let left = (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("vms").path)) ?? []
+        XCTAssertEqual(left, [], "no VM is left behind")
+    }
+
     func testSavedPoliciesFromEarlierVersionsKeepTheChannelOff() throws {
         var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(VMSecurityPolicy.tier2Confidential)) as? [String: Any])
         XCTAssertNotNil(saved.removeValue(forKey: "allowGuestJobs"))
