@@ -30,9 +30,9 @@ This architecture is org-agnostic and 100% backward-compatible with existing Git
 
 | Tier | Config / CLI Value | Admission Gates | Intended Deployment |
 |---|---|---|---|
-| **Tier 1 (Standard)** | `tier1` (`1`) | APFS CoW ephemeral VMs, zero host folder mounts, zero clipboard sharing, `pf` RFC1918/CGNAT/multicast/link-local/mDNS blocking, 2-VM Apple Silicon slot ceiling. | Self-hosted CI runners & trusted compute. |
+| **Tier 1 (Standard)** | `tier1` (`1`) | APFS CoW ephemeral VMs, zero host folder mounts, zero clipboard sharing, `pf` RFC1918/CGNAT/multicast/link-local/mDNS blocking, 2-VM Apple Silicon slot ceiling. | Self-hosted CI runners & trusted compute. The VM and `pf` parts apply to VMs, which cannot run worker jobs yet. |
 | **Tier 2 (Confidential)** | `tier2` (`2`) | All Tier 1 controls **plus** SIP strictly enabled (`csr_get_active_config == 0`), SSV sealed root snapshot, Full Security boot policy (explicit fail on Reduced/Permissive), valid Developer ID + Hardened Runtime (`get-task-allow` absent/false), `PT_DENY_ATTACH` + `P_TRACED` anti-tamper, Secure Enclave P-256 attestation key, zero host inspection surfaces (no serial console logs, no framebuffer/HID/audio capture), in-guest encrypted RAM scratch volume, in-guest E2E X25519+ChaCha20-Poly1305 tunnel, zeroizing `secureWipe` on teardown. | Intended for multi-tenant nodes. Not ready for that use: see "What works today". |
-| **Tier 2 Strict (MDM)** | `tier2-mdm` (`2-mdm`) | All Tier 2 Confidential controls **plus** Apple Business Manager (ABM) / ADE supervision, valid Apple Enterprise / Managed Device Attestation (ACME) X.509 certificate chain, and pinned Developer ID Team ID. | Managed colocation / datacenter Mac Mini fleets. |
+| **Tier 2 Strict (MDM)** | `tier2-mdm` (`2-mdm`) | All Tier 2 Confidential controls **plus** Apple Business Manager (ABM) / ADE supervision, valid Apple Enterprise / Managed Device Attestation (ACME) X.509 certificate chain, and pinned Developer ID Team ID. | Intended for managed colocation fleets. Not ready for multi-tenant use: see "What works today". |
 
 ### Protections in the Design
 
@@ -55,7 +55,7 @@ Unlike AMD SEV-SNP or Intel TDX, Apple Silicon does **not** currently expose har
 
 - A **physically present attacker with unrestricted Recovery Mode access** could reboot a standalone, unmanaged Mac, downgrade boot security to Permissive, disable SIP, or replace the `mac-runner` binary.
 - **How Tier 2 mitigates this honestly:**
-  - Any downgrade of SIP, SSV, Boot Security, or Hardened Runtime is **cryptographically attested** in the Secure Enclave-signed `AttestationReport` and rejected fail-closed by `LeaseManager` and `Tier2AttestationVerifier`.
+  - Any downgrade of SIP, SSV, Boot Security, or Hardened Runtime is **cryptographically attested** in the Secure Enclave-signed `AttestationReport` and rejected by `Tier2AttestationVerifier`. `LeaseManager` has the same check, but nothing starts leases through it yet.
   - In **Tier 2 Strict MDM** (`tier2-mdm`), **Apple Business Manager (ABM) + MDM + Recovery Lock** prevents physical/local operators from entering macOS Recovery or altering LocalPolicy without the MDM-escrowed Recovery Lock password, and **Apple Managed Device Attestation (ACME)** cryptographically binds the device's Secure Enclave hardware identity to the MDM certificate chain.
 - **Local Development Escape Hatch:** `LeaseManager` supports an explicit `allowUnverifiedLocalDev` flag strictly for local development/testing. Every receipt and attestation report produced under this flag is permanently stamped `"devOverride": true` and **unconditionally rejected** by `Tier2AttestationVerifier`.
 
@@ -92,7 +92,7 @@ For a Mac to pass `mac-runner security-check --tier 2`, the running `mac-runner`
 
 ## 3. ABM + MDM + Recovery Lock + Managed Device Attestation Provisioning (Colo Mac Minis)
 
-To operate colocation Mac Minis at **`tier2-mdm`** (`SecurityTier.tier2StrictMDM`):
+The planned setup for colocation Mac Minis at **`tier2-mdm`** (`SecurityTier.tier2StrictMDM`). The security check and the config file work today. Running strangers' work this way does not, and the compute worker does not use the WireGuard tunnel below:
 
 1. **Apple Business Manager (ABM) Enrollment:**
    - Purchase Mac Minis through Apple Business / Authorized Reseller linked to your ABM Organization ID (or enroll via Apple Configurator for Apple Silicon).

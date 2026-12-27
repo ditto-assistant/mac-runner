@@ -1,6 +1,6 @@
 # Security Policy
 
-Mac Runner (`ditto-assistant/mac-runner`) enforces bidirectional, fail-closed security on Apple Silicon Macs—protecting both multi-tenant compute renters and Mac host operators—alongside isolated self-hosted GitHub Actions runner workflows.
+Mac Runner (`ditto-assistant/mac-runner`) runs self-hosted GitHub Actions runners on Apple Silicon Macs and can check and attest the state of the host. Running other people's work in isolation is a design in progress: **today it does not protect a renter from the Mac's operator, or an operator from a stranger's work.** See [what works today](docs/tier2-confidential-mac.md#what-works-today).
 
 ---
 
