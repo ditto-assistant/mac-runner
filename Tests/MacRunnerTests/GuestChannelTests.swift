@@ -222,7 +222,20 @@ final class GuestChannelTests: XCTestCase {
 
     // MARK: - VM executor
 
-    private func makeExecutor(guestJobs: Bool, agent: GuestAgent?, startTimeout: Duration = .seconds(5)) throws -> (VirtualizationWorkerExecutor, URL) {
+    private func makeExecutor(
+        guestJobs: Bool,
+        agent: GuestAgent?,
+        startTimeout: Duration = .seconds(5)
+    ) throws -> (VirtualizationWorkerExecutor, URL) {
+        let (executor, _, root) = try makeExecutorAndManager(guestJobs: guestJobs, agent: agent, startTimeout: startTimeout)
+        return (executor, root)
+    }
+
+    private func makeExecutorAndManager(
+        guestJobs: Bool,
+        agent: GuestAgent?,
+        startTimeout: Duration = .seconds(5)
+    ) throws -> (VirtualizationWorkerExecutor, MacOSVMManager, URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("guest-channel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let image = root.appendingPathComponent("base.img")
@@ -247,6 +260,7 @@ final class GuestChannelTests: XCTestCase {
                 guestJobsEnabled: guestJobs,
                 guestStartTimeout: startTimeout
             ),
+            manager,
             root
         )
     }
@@ -262,6 +276,8 @@ final class GuestChannelTests: XCTestCase {
         let offJobs = await fake.jobs
         XCTAssertTrue(offJobs.isEmpty)
         await off.cleanupAllLeases()
+        let afterStop = await off.execute(job: startJob())
+        XCTAssertEqual(afterStop.status, "failed", "a stopped worker starts no VM")
 
         let (on, onRoot) = try makeExecutor(guestJobs: true, agent: GuestAgent(executor: fake))
         defer { try? FileManager.default.removeItem(at: onRoot) }
@@ -324,6 +340,19 @@ final class GuestChannelTests: XCTestCase {
             let left = (try? FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("vms").path)) ?? []
             XCTAssertEqual(left, [], "no VM is left behind")
         }
+    }
+
+    func testLeaseEndsWhenItsVMWasRemovedElsewhere() async throws {
+        let fake = FakeExecutor(.completed(.null))
+        let (executor, manager, root) = try makeExecutorAndManager(guestJobs: true, agent: GuestAgent(executor: fake))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let start = await executor.execute(job: startJob())
+        XCTAssertEqual(start.status, "completed", start.error ?? "")
+        for vm in await manager.listVMs() { try await manager.destroyVM(namedOrID: vm.id.uuidString, force: true) }
+        let deleted = await executor.execute(job: job("delete_vm"))
+        XCTAssertEqual(deleted.status, "completed", deleted.error ?? "")
+        let count = await executor.activeLeaseCount
+        XCTAssertEqual(count, 0)
     }
 
     /// Cancelling the task that starts a VM must not leave the VM, or wait for its time limit.

@@ -1876,7 +1876,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         var guestWait: Task<Void, Error>?
     }
     private var leases: [String: Lease] = [:]
-    private var isCleaningUp = false
+    /// Set by `cleanupAllLeases`, which ends this executor's work for good.
+    private var isStopping = false
 
     init(
         maxSlots: Int = 2,
@@ -1937,7 +1938,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             do {
                 let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
                 let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: payload?.leaseId)
-                guard !isCleaningUp else { return .failed("This worker is stopping") }
+                guard !isStopping else { return .failed("This worker is stopping") }
                 guard leases[leaseId] == nil else {
                     return .failed("A VM is already running for lease '\(leaseId)'")
                 }
@@ -2062,7 +2063,11 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         leases[leaseId]?.state = .stopping
         do {
             if let vmID = lease.vmID {
-                try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+                do {
+                    try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+                } catch MacOSVMError.vmNotFound {
+                    // Already removed, for example with `mac-runner vm destroy`.
+                }
             }
             if leases[leaseId]?.token == token { leases.removeValue(forKey: leaseId) }
         } catch {
@@ -2088,8 +2093,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     }
 
     func cleanupAllLeases() async {
-        isCleaningUp = true
-        defer { isCleaningUp = false }
+        isStopping = true
         // Its own tasks, so that cancelling the caller cannot cut the cleanup short.
         let ending = leases.keys.map { leaseId in
             Task {
