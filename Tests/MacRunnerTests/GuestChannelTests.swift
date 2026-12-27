@@ -27,6 +27,11 @@ final class GuestChannelTests: XCTestCase {
         MacComputeJobView(id: "job-1", leaseId: lease, nodeId: "node-1", kind: kind, payload: .object(payload))
     }
 
+    /// Small enough for a hosted runner, which has 3 processors.
+    private func startJob() -> MacComputeJobView {
+        job("start_vm", payload: ["vcpu": .int(2), "memoryGib": .int(2)])
+    }
+
     /// Runs `job` against a guest that writes `raw` and hangs up.
     private func outcome(whenGuestSends raw: Data, to kind: String = "exec") async throws -> WorkerJobOutcome {
         let pair = try Self.socketPair()
@@ -250,7 +255,7 @@ final class GuestChannelTests: XCTestCase {
         let fake = FakeExecutor(.completed(.object(["exitCode": .int(0), "stdout": .string(""), "stderr": .string("")])))
         let (off, offRoot) = try makeExecutor(guestJobs: false, agent: GuestAgent(executor: fake))
         defer { try? FileManager.default.removeItem(at: offRoot) }
-        let offStart = await off.execute(job: job("start_vm"))
+        let offStart = await off.execute(job: startJob())
         XCTAssertEqual(offStart.status, "completed", offStart.error ?? "")
         let offExec = await off.execute(job: job())
         XCTAssertEqual(offExec.status, "failed")
@@ -262,7 +267,7 @@ final class GuestChannelTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: onRoot) }
         let early = await on.execute(job: job())
         XCTAssertEqual(early.status, "failed", "no VM yet")
-        let start = await on.execute(job: job("start_vm"))
+        let start = await on.execute(job: startJob())
         XCTAssertEqual(start.status, "completed", start.error ?? "")
         let exec = await on.execute(job: job())
         XCTAssertEqual(exec.status, "completed", exec.error ?? "")
@@ -279,7 +284,7 @@ final class GuestChannelTests: XCTestCase {
     func testVMWhoseHelperNeverAnswersIsRemoved() async throws {
         let (executor, root) = try makeExecutor(guestJobs: true, agent: nil, startTimeout: .milliseconds(600))
         defer { try? FileManager.default.removeItem(at: root) }
-        let start = await executor.execute(job: job("start_vm"))
+        let start = await executor.execute(job: startJob())
         XCTAssertEqual(start.status, "failed")
         let count = await executor.activeLeaseCount
         XCTAssertEqual(count, 0)
@@ -291,12 +296,14 @@ final class GuestChannelTests: XCTestCase {
         for viaCleanup in [false, true] {
             let (executor, root) = try makeExecutor(guestJobs: true, agent: nil, startTimeout: .seconds(20))
             defer { try? FileManager.default.removeItem(at: root) }
-            let startJob = job("start_vm")
-            let start = Task { await executor.execute(job: startJob) }
+            let request = startJob()
+            let start = Task { await executor.execute(job: request) }
             try await Task.sleep(for: .milliseconds(300))
+            let starting = await executor.activeLeaseCount
+            XCTAssertEqual(starting, 1, "the VM must still be starting for this test to mean anything")
             let early = await executor.execute(job: job())
             XCTAssertEqual(early.status, "failed", "a starting VM takes no jobs")
-            let again = await executor.execute(job: job("start_vm"))
+            let again = await executor.execute(job: startJob())
             XCTAssertEqual(again.status, "failed", "one VM per lease")
 
             let began = Date()
@@ -323,9 +330,11 @@ final class GuestChannelTests: XCTestCase {
     func testCancellingAStartRemovesItsVM() async throws {
         let (executor, root) = try makeExecutor(guestJobs: true, agent: nil, startTimeout: .seconds(20))
         defer { try? FileManager.default.removeItem(at: root) }
-        let startJob = job("start_vm")
-        let start = Task { await executor.execute(job: startJob) }
+        let request = startJob()
+        let start = Task { await executor.execute(job: request) }
         try await Task.sleep(for: .milliseconds(300))
+        let starting = await executor.activeLeaseCount
+        XCTAssertEqual(starting, 1, "the VM must still be starting for this test to mean anything")
         let began = Date()
         start.cancel()
         let got = await start.value
@@ -388,7 +397,7 @@ final class GuestChannelTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: work) }
         let (executor, root) = try makeExecutor(guestJobs: true, agent: GuestAgent(workRoot: work.path, insideVirtualMachine: true))
         defer { try? FileManager.default.removeItem(at: root) }
-        let start = await executor.execute(job: job("start_vm"))
+        let start = await executor.execute(job: startJob())
         XCTAssertEqual(start.status, "completed", start.error ?? "")
 
         let text = Data("hello from the host".utf8).base64EncodedString()
