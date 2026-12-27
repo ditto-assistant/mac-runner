@@ -130,6 +130,14 @@ enum CLIHandler {
             await handleSidecar(args: Array(args.dropFirst()))
         case "worker":
             await handleWorker(args: Array(args.dropFirst()))
+        case "guest-agent":
+            // Started inside a VM image, never by an operator, so it is not in the usage text.
+            do {
+                try await GuestAgent(workRoot: "/var/ditto-work").serve()
+            } catch {
+                FileHandle.standardError.write(Data("guest-agent: \(error.localizedDescription)\n".utf8))
+                exit(1)
+            }
         default:
             print("Unknown command: \(command)")
             printUsage()

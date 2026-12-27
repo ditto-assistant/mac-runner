@@ -314,6 +314,14 @@ actor MacOSVMManager {
         }
     }
 
+    /// Connects to the job helper inside a VM that this process runs.
+    func openGuestStream(id: UUID) async throws -> GuestStream {
+        guard let instance = instances[id], instance.state == .running, instance.ownerPID == getpid() else {
+            throw GuestChannelError.unavailable("the VM is not running")
+        }
+        return try await driver.openGuestStream(id: id)
+    }
+
     /// Stops a running (or retryable stopping) VM cleanly or via force-kill,
     /// removing its `pf` network rules only after shutdown succeeds and epoch still matches.
     @discardableResult
