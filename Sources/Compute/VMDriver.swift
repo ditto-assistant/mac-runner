@@ -18,6 +18,7 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
     var attachesAudioOrCamera: Bool
     var attachesUSBControllers: Bool
     var attachesMemoryBalloon: Bool
+    var attachesGuestJobSocket: Bool
     var attachesNetworkInterface: Bool
     var networkAttachment: VMNetworkAttachmentKind
 
@@ -40,6 +41,7 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
             !attachesAudioOrCamera &&
             !attachesUSBControllers &&
             !attachesMemoryBalloon &&
+            !attachesGuestJobSocket &&
             !usesHostNAT
     }
 
@@ -77,6 +79,7 @@ struct VMDeviceLockdownPlan: Sendable, Equatable {
             attachesAudioOrCamera: false,
             attachesUSBControllers: false,
             attachesMemoryBalloon: false,
+            attachesGuestJobSocket: profile.securityPolicy.allowGuestJobs,
             attachesNetworkInterface: netAttachment != .none,
             networkAttachment: netAttachment
         )
@@ -103,6 +106,15 @@ protocol MacOSVMDriver: Sendable {
 
     /// Samples live resource usage for a running VM, or `nil` if not running.
     func metrics(for id: UUID) async -> VMResourceMetrics?
+
+    /// Connects to the job helper inside a running VM.
+    func openGuestStream(id: UUID) async throws -> GuestStream
+}
+
+extension MacOSVMDriver {
+    func openGuestStream(id: UUID) async throws -> GuestStream {
+        throw GuestChannelError.unavailable("this driver does not provide one")
+    }
 }
 
 #if canImport(Virtualization) && arch(arm64)
@@ -333,6 +345,32 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
     }
 
     /// Builds a hardened `VZVirtualMachineConfiguration` for a macOS 14+ guest.
+    func openGuestStream(id: UUID) async throws -> GuestStream {
+        guard let handle = handles[id] else { throw GuestChannelError.unavailable("the VM is not running") }
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<GuestStream, Error>) in
+            handle.queue.async {
+                guard let device = handle.machine.socketDevices.first as? VZVirtioSocketDevice else {
+                    continuation.resume(throwing: GuestChannelError.unavailable("the VM was started without one"))
+                    return
+                }
+                device.connect(toPort: GuestProtocol.port) { result in
+                    switch result {
+                    case .success(let connection):
+                        // The connection closes its descriptor when released, so use a copy.
+                        let copy = dup(connection.fileDescriptor)
+                        guard copy >= 0 else {
+                            continuation.resume(throwing: GuestChannelError.closed)
+                            return
+                        }
+                        continuation.resume(returning: GuestStream(descriptor: copy, owner: connection))
+                    case .failure(let error):
+                        continuation.resume(throwing: GuestChannelError.unavailable(error.localizedDescription))
+                    }
+                }
+            }
+        }
+    }
+
     private func buildConfiguration(
         for instance: VMInstance
     ) throws -> (VZVirtualMachineConfiguration, UserspaceNetworkBridge?) {
@@ -476,11 +514,11 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
         // - Zero host folder mounts (`directorySharingDevices = []`)
         // - Zero clipboard / virtio console sharing (`consoleDevices = []`)
         // - Zero host-logged serial consoles (`serialPorts = []`)
-        // - Zero host-guest vsock channels (`socketDevices = []`)
+        // - No host-guest socket, unless the owner_only job channel is on
         config.directorySharingDevices = []
         config.consoleDevices = []
         config.serialPorts = []
-        config.socketDevices = []
+        config.socketDevices = devicePlan.attachesGuestJobSocket ? [VZVirtioSocketDeviceConfiguration()] : []
 
         return (config, networkBridge)
     }
@@ -528,15 +566,18 @@ actor InMemoryVMDriver: MacOSVMDriver {
     private(set) var stopHistory: [(id: UUID, force: Bool)] = []
     var failStartWith: MacOSVMError?
     var hostSupported: Bool
+    private let guestStream: (@Sendable (UUID) throws -> GuestStream)?
     let hostPhysicalCPUs: Int
     let hostMemoryBytes: UInt64
 
     init(
         hostSupported: Bool = true,
+        guestStream: (@Sendable (UUID) throws -> GuestStream)? = nil,
         hostPhysicalCPUs: Int = ProcessInfo.processInfo.processorCount,
         hostMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) {
         self.hostSupported = hostSupported
+        self.guestStream = guestStream
         self.hostPhysicalCPUs = hostPhysicalCPUs
         self.hostMemoryBytes = hostMemoryBytes
     }
@@ -562,6 +603,13 @@ actor InMemoryVMDriver: MacOSVMDriver {
         )
         runningVMs[instance.id] = (instance, Date())
         startHistory.append(instance.id)
+    }
+
+    func openGuestStream(id: UUID) async throws -> GuestStream {
+        guard let running = runningVMs[id], running.instance.profile.securityPolicy.allowGuestJobs, let guestStream else {
+            throw GuestChannelError.unavailable("the VM was started without one")
+        }
+        return try guestStream(id)
     }
 
     func stopVM(id: UUID, force: Bool, gracefulTimeout: TimeInterval) async throws {

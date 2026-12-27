@@ -1862,6 +1862,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     let accessPolicy: WorkerAccessPolicy
     let enableInteractiveDesktop: Bool
     private let desktopController: OwnerDesktopController?
+    /// Runs jobs inside the VM. Off: no worker option turns it on until it is proven on a real VM.
+    nonisolated let guestJobsEnabled: Bool
+    private let guestStartTimeout: Duration
     private var leaseToVMID: [String: UUID] = [:]
 
     init(
@@ -1872,7 +1875,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         vmManager: MacOSVMManager? = nil,
         accessPolicy: WorkerAccessPolicy = .ownerOnly,
         enableInteractiveDesktop: Bool = false,
-        desktopController: OwnerDesktopController? = nil
+        desktopController: OwnerDesktopController? = nil,
+        guestJobsEnabled: Bool = false,
+        guestStartTimeout: Duration = .seconds(100)
     ) throws {
         if accessPolicy == .publicPool && (enableInteractiveDesktop || desktopController != nil) {
             throw OwnerDesktopError.forbiddenInPublicPool(
@@ -1886,6 +1891,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         self.accessPolicy = accessPolicy
         self.enableInteractiveDesktop = enableInteractiveDesktop
         self.desktopController = desktopController
+        self.guestJobsEnabled = guestJobsEnabled
+        self.guestStartTimeout = guestStartTimeout
     }
 
     var activeLeaseCount: Int {
@@ -1897,9 +1904,10 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     /// - `owner_only` + `enableInteractiveDesktop`: `.ownerInteractiveDesktop` (display + USB keyboard + pointer/trackpad).
     /// - `owner_only` without `--enable-desktop`: `.tier2Confidential`.
     nonisolated func resolvedVMSecurityPolicy() throws -> VMSecurityPolicy {
-        let policy: VMSecurityPolicy = (accessPolicy == .ownerOnly && enableInteractiveDesktop)
+        var policy: VMSecurityPolicy = (accessPolicy == .ownerOnly && enableInteractiveDesktop)
             ? .ownerInteractiveDesktop
             : .tier2Confidential
+        policy.allowGuestJobs = guestJobsEnabled
         try policy.validate(forAccessPolicy: accessPolicy)
         return policy
     }
@@ -1930,8 +1938,17 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                     securityPolicy: securityPolicy
                 )
                 let created = try await vmManager.createVM(profile: profile, leaseID: UUID(uuidString: leaseId))
-                _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
+                // Recorded first, so stopping the lease also removes a VM that failed to start.
                 leaseToVMID[leaseId] = created.id
+                do {
+                    _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
+                    if guestJobsEnabled { try await waitForGuest(created.id) }
+                } catch {
+                    if (try? await vmManager.destroyVM(namedOrID: created.id.uuidString, force: true)) != nil {
+                        leaseToVMID.removeValue(forKey: leaseId)
+                    }
+                    throw error
+                }
                 let plan = VMDeviceLockdownPlan.plan(for: profile)
                 await desktopController?.recordVMDevicesAttached(leaseId: leaseId, plan: plan)
                 return .completed(.object([
@@ -1966,6 +1983,17 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 desktopController: desktopController
             )
 
+        case _ where guestJobsEnabled && GuestProtocol.jobKinds.contains(job.kind):
+            do {
+                let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: nil)
+                guard let vmID = leaseToVMID[leaseId] else {
+                    return .failed("No VM is running for lease '\(leaseId)'")
+                }
+                return await GuestClient.run(job, over: try await vmManager.openGuestStream(id: vmID))
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+
         case "exec", "write_file", "read_file":
             return .failed(
                 "Guest agent RPC for '\(job.kind)' inside Virtualization.framework VMs requires guest vsock session; use --driver sandboxed-workspace for direct host-sandboxed job execution"
@@ -1973,6 +2001,19 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
 
         default:
             return .failed("Unsupported job kind '\(job.kind)'")
+        }
+    }
+
+    private func waitForGuest(_ id: UUID) async throws {
+        let deadline = ContinuousClock.now + guestStartTimeout
+        while true {
+            do {
+                try await GuestClient.ping(over: try await vmManager.openGuestStream(id: id), timeout: .seconds(5))
+                return
+            } catch {
+                guard ContinuousClock.now + .milliseconds(500) < deadline else { throw error }
+                try await Task.sleep(for: .milliseconds(500))
+            }
         }
     }
 

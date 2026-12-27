@@ -99,6 +99,9 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
     /// and Tier 2 Confidential leases!
     var allowInteractiveDesktop: Bool
 
+    /// Attaches a virtio socket so the host can run jobs inside the guest. Off by default.
+    var allowGuestJobs: Bool
+
     static let strictMultiTenant = VMSecurityPolicy(
         allowHostFolderMounts: false,
         allowClipboardSharing: false,
@@ -189,7 +192,8 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         requireInGuestEncryptedStorage: Bool = false,
         requireInGuestE2ETunnel: Bool = false,
         secureWipeOnTeardown: Bool = false,
-        allowInteractiveDesktop: Bool = false
+        allowInteractiveDesktop: Bool = false,
+        allowGuestJobs: Bool = false
     ) {
         self.allowHostFolderMounts = allowHostFolderMounts
         self.allowClipboardSharing = allowClipboardSharing
@@ -201,6 +205,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         self.requireInGuestE2ETunnel = requireInGuestE2ETunnel
         self.secureWipeOnTeardown = secureWipeOnTeardown
         self.allowInteractiveDesktop = allowInteractiveDesktop
+        self.allowGuestJobs = allowGuestJobs
     }
 
     init(from decoder: Decoder) throws {
@@ -215,6 +220,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
         requireInGuestE2ETunnel = try c.decodeIfPresent(Bool.self, forKey: .requireInGuestE2ETunnel) ?? false
         secureWipeOnTeardown = try c.decodeIfPresent(Bool.self, forKey: .secureWipeOnTeardown) ?? false
         allowInteractiveDesktop = try c.decodeIfPresent(Bool.self, forKey: .allowInteractiveDesktop) ?? false
+        allowGuestJobs = try c.decodeIfPresent(Bool.self, forKey: .allowGuestJobs) ?? false
     }
 
     /// True when all Tier 2 VM lockdown invariants are satisfied (including zero host NAT
@@ -227,6 +233,7 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
             !allowSerialConsoleLogging &&
             !allowHostFramebufferCapture &&
             !allowInteractiveDesktop &&
+            !allowGuestJobs &&
             requireInGuestEncryptedStorage &&
             requireInGuestE2ETunnel &&
             secureWipeOnTeardown
@@ -255,6 +262,9 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
     func validate(forAccessPolicy accessPolicy: WorkerAccessPolicy) throws {
         try validateForMultiTenant()
         if accessPolicy == .publicPool {
+            guard !allowGuestJobs else {
+                throw MacOSVMError.securityPolicyViolation("Jobs through the host-guest channel are owner_only")
+            }
             guard !allowInteractiveDesktop else {
                 throw MacOSVMError.securityPolicyViolation(
                     "Interactive desktop mode (allowInteractiveDesktop) is unconditionally forbidden in public_pool"
