@@ -679,6 +679,8 @@ struct WorkerCommand: Equatable {
     var vmAuxStoragePath: String?
     /// Use the sidecar's node identity instead of one kept beside the lease root.
     var useHostIdentity: Bool = false
+    /// List this Mac on SN118 under this hotkey.
+    var sn118Hotkey: String?
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
@@ -691,6 +693,7 @@ struct WorkerCommand: Equatable {
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
                                                       [--use-host-identity]
+                                                      [--sn118-hotkey <ss58>]
                                                       [--relay-ca-cert <path>]
                                                       [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
                                                       [--max-slots <1|2>] [--ready-file <path>]
@@ -725,8 +728,8 @@ struct WorkerCommand: Equatable {
         var vmBaseImagePath: String?
         var vmHardwareModelPath: String?
         var vmAuxStoragePath: String?
-        /// Use the sidecar's node identity instead of one kept beside the lease root.
-    var useHostIdentity: Bool = false
+        var useHostIdentity = false
+        var sn118Hotkey: String?
 
         var i = 0
         while i < args.count {
@@ -782,6 +785,12 @@ struct WorkerCommand: Equatable {
                     return .failure(.message("--lease-root requires a directory path"))
                 }
                 leaseRoot = args[i + 1]
+                i += 2
+            case "--sn118-hotkey":
+                guard i + 1 < args.count, SN118NodeClient.isValidHotkey(args[i + 1]) else {
+                    return .failure(.message("--sn118-hotkey requires an SS58 hotkey address"))
+                }
+                sn118Hotkey = args[i + 1]
                 i += 2
             case "--use-host-identity":
                 useHostIdentity = true
@@ -947,7 +956,8 @@ struct WorkerCommand: Equatable {
             vmBaseImagePath: vmBaseImagePath,
             vmHardwareModelPath: vmHardwareModelPath,
             vmAuxStoragePath: vmAuxStoragePath,
-            useHostIdentity: useHostIdentity
+            useHostIdentity: useHostIdentity,
+            sn118Hotkey: sn118Hotkey
         ))
     }
 
@@ -974,7 +984,8 @@ struct WorkerCommand: Equatable {
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,
             vmHardwareModelPath: vmHardwareModelPath,
-            vmAuxStoragePath: vmAuxStoragePath
+            vmAuxStoragePath: vmAuxStoragePath,
+            sn118Hotkey: sn118Hotkey
         )
     }
 

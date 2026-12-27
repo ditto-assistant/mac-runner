@@ -102,6 +102,9 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
     var vmBaseImagePath: String?
     var vmHardwareModelPath: String?
     var vmAuxStoragePath: String?
+    /// Lists this Mac on SN118 under this hotkey. `nil` keeps it off the subnet.
+    var sn118Hotkey: String?
+    var sn118BaseURL: URL
 
     init(
         backendURL: URL,
@@ -126,8 +129,12 @@ struct WorkerDaemonConfig: Sendable, Equatable, CustomStringConvertible, CustomD
         desktopTunnelPort: UInt16 = 0,
         vmBaseImagePath: String? = nil,
         vmHardwareModelPath: String? = nil,
-        vmAuxStoragePath: String? = nil
+        vmAuxStoragePath: String? = nil,
+        sn118Hotkey: String? = nil,
+        sn118BaseURL: URL = SN118NodeClient.defaultBaseURL
     ) {
+        self.sn118Hotkey = sn118Hotkey
+        self.sn118BaseURL = sn118BaseURL
         self.backendURL = backendURL
         self.apiToken = apiToken
         self.accessPolicy = accessPolicy
@@ -2011,6 +2018,7 @@ actor WorkerDaemon {
     private let executor: any WorkerJobExecuting
     private let desktopController: OwnerDesktopController?
     private let relayTLSTrustAnchors: [SecCertificate]?
+    private let sn118: SN118NodeClient?
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
@@ -2084,6 +2092,11 @@ actor WorkerDaemon {
             storageDirectory: attestDir,
             forceSoftwareFallback: config.allowDevAttestation
         )
+
+        let identity = self.attestationService
+        self.sn118 = config.sn118Hotkey.map {
+            SN118NodeClient(baseURL: config.sn118BaseURL, hotkey: $0, attestationService: identity)
+        }
 
         if let caPath = config.relayTLSCACertPath {
             if config.accessPolicy == .publicPool {
@@ -2432,8 +2445,36 @@ actor WorkerDaemon {
                 logger("[mac-runner worker] drain warning for nodeId=\(activeNodeId): \(error.localizedDescription)")
             }
         }
+        if let sn118, await sn118.isRegistered {
+            do {
+                try await sn118.heartbeat(availableSlots: 0, maxSlots: config.maxSlots, draining: true)
+            } catch {
+                logger("[mac-runner worker] SN118 drain warning: \(error.localizedDescription)")
+            }
+        }
         await executor.cleanupAllLeases()
         await teardownTransport()
+    }
+
+    /// SN118 only lists this Mac, so its failures never stop or delay jobs.
+    private func reportToSN118(activeSlots: Int) async {
+        guard let sn118, !stopRequested else { return }
+        do {
+            if await !sn118.isRegistered {
+                let capabilities = HardwareProbeService.collectCapabilities(
+                    activeVMSlots: activeSlots,
+                    configuredMaxVMSlots: config.maxSlots,
+                    operatingMode: .dedicated
+                )
+                try await sn118.register(capabilities: capabilities, maxSlots: config.maxSlots) { challenge in
+                    try await self.buildAttestation(challenge: challenge, activeSlots: activeSlots).2
+                }
+                logger("[mac-runner worker] listed on SN118")
+            }
+            try await sn118.heartbeat(availableSlots: config.maxSlots - activeSlots, maxSlots: config.maxSlots)
+        } catch {
+            logger("[mac-runner worker] SN118 warning: \(error.localizedDescription)")
+        }
     }
 
     private func checkEnrollment(_ node: MacComputeNodeView) throws {
@@ -2714,6 +2755,7 @@ actor WorkerDaemon {
         lastHeartbeatAt = Date()
         heartbeatFailureCount = 0
         heartbeatRetryNotBefore = nil
+        await reportToSN118(activeSlots: activeSlots)
     }
 
     // MARK: - Ready File
