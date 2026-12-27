@@ -32,19 +32,23 @@ enum EgressPolicy: String, Codable, Sendable, Equatable, CaseIterable {
     /// enabled in `public_pool` or without server-signed KYC/attribution authorization).
     case directResidential = "direct_residential"
 
+    /// Jobs get no network at all. Only for `owner_only` sandboxed-workspace workers, whose
+    /// per-job Seatbelt profile denies every socket, so no relay is needed.
+    case noNetwork = "none"
+
     /// Whether this policy is permitted to execute today without future KYC authorization.
     var isCurrentlyAuthorized: Bool {
         switch self {
         case .dittoRelay:
             return true
-        case .directResidential:
+        case .directResidential, .noNetwork:
             return false
         }
     }
 
     func validateForCurrentRuntime() throws {
         switch self {
-        case .dittoRelay:
+        case .dittoRelay, .noNetwork:
             return
         case .directResidential:
             throw MacOSVMError.securityPolicyViolation(
@@ -395,6 +399,9 @@ struct VMNetworkPolicy: Codable, Sendable, Equatable {
 
     func validate() throws {
         try egressPolicy.validateForCurrentRuntime()
+        guard egressPolicy != .noNetwork || mode == .none else {
+            throw MacOSVMError.networkIsolationFailed("egress_policy 'none' requires VM network mode 'none'")
+        }
         guard EgressTunnelConfig.isValidInterfaceName(guestBridgeInterface) else {
             throw MacOSVMError.networkIsolationFailed("Invalid guest bridge interface '\(guestBridgeInterface)'")
         }

@@ -1252,8 +1252,7 @@ class RunnerManager: ObservableObject {
             let collected = await Task.detached(priority: .utility) {
                 HostSecurityVerifier.collectPosture(
                     attestationService: HardwareAttestationService(),
-                    enforceDenyAttach: false,
-                    vmLockdownCompliant: true
+                    enforceDenyAttach: false
                 )
             }.value
             hostSecurityPosture = collected

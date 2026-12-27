@@ -681,6 +681,56 @@ final class WorkerDaemonTests: XCTestCase {
         }
     }
 
+    private func ownerOnlyConfig(backendPort: UInt16, leases: String) -> WorkerDaemonConfig {
+        WorkerDaemonConfig(
+            backendURL: URL(string: "http://127.0.0.1:\(backendPort)")!,
+            apiToken: "ditto_owner_only_token",
+            accessPolicy: .ownerOnly,
+            egressPolicy: .noNetwork,
+            driver: .sandboxedWorkspace,
+            sandbox: false,
+            leaseRoot: tempDir.appendingPathComponent(leases, isDirectory: true).path,
+            pollIntervalMs: 30,
+            heartbeatIntervalSec: 1,
+            maxSlots: 1,
+            operatorConsent: MacComputeConsentInput.standard(),
+            allowDevAttestation: true,
+            selfTestRelay: false
+        )
+    }
+
+    /// The backend must confirm the network setting and the owner before the node goes active.
+    func testWorkerDrainsWhenEnrollmentDoesNotConfirmTheOwnerOnlyRules() async throws {
+        for (name, egress, owner) in [
+            ("network allowed", "ditto_relay", "4242"),
+            ("owner missing", nil, nil),
+            ("owner blank", nil, " ")
+        ] as [(String, String?, String?)] {
+            let server = try MockLoopbackBackendServer(
+                expectedToken: "ditto_owner_only_token",
+                assignedNodeId: "node-rules-1",
+                relayEndpoint: "",
+                relaySessionToken: "",
+                queuedJobs: [],
+                enrollEgressPolicyOverride: egress,
+                enrollOwnerUserId: owner
+            )
+            defer { server.stop() }
+            let daemon = try WorkerDaemon(
+                config: ownerOnlyConfig(backendPort: server.port, leases: "rules-leases"),
+                logger: { _ in }
+            )
+            do {
+                _ = try await daemon.run()
+                XCTFail("\(name): worker must refuse to start")
+            } catch {}
+            XCTAssertEqual(server.enrollRequests.count, 1, name)
+            XCTAssertEqual(server.drainRequests.count, 1, name)
+            XCTAssertEqual(server.heartbeatAttempts, 0, name)
+            XCTAssertEqual(server.pollRequests, 0, name)
+        }
+    }
+
     func testWorkerFailsClosedWhenRelayRejectsJWT() async throws {
         let apiToken = "ditto_failclosed_token"
         let relayServer = try MockLoopbackRelayServer(mode: .rejectAuthError("token expired"))
@@ -2744,6 +2794,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         let request: MacComputeCompleteJobRequest
     }
 
+    static let ownerUserId = "4242"
     let port: UInt16
     let issuedChallenge = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -2763,6 +2814,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
     private var _heartbeatScriptedStatuses: [Int]
     private let egressSessionTTLSeconds: Int
     private let enrollAccessPolicyOverride: String?
+    private let enrollEgressPolicyOverride: String?
+    private let enrollOwnerUserId: String?
     private var _challengeRequests = 0
     private var _enrollRequests: [MacComputeEnrollRequest] = []
     private var _heartbeatAttempts = 0
@@ -2798,7 +2851,9 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         egressSessionScriptedStatuses: [Int] = [],
         heartbeatScriptedStatuses: [Int] = [],
         egressSessionTTLSeconds: Int = 900,
-        enrollAccessPolicyOverride: String? = nil
+        enrollAccessPolicyOverride: String? = nil,
+        enrollEgressPolicyOverride: String? = nil,
+        enrollOwnerUserId: String? = MockLoopbackBackendServer.ownerUserId
     ) throws {
         self.expectedToken = expectedToken
         self.assignedNodeId = assignedNodeId
@@ -2811,6 +2866,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         self._heartbeatScriptedStatuses = heartbeatScriptedStatuses
         self.egressSessionTTLSeconds = egressSessionTTLSeconds
         self.enrollAccessPolicyOverride = enrollAccessPolicyOverride
+        self.enrollEgressPolicyOverride = enrollEgressPolicyOverride
+        self.enrollOwnerUserId = enrollOwnerUserId
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw POSIXError(.EIO) }
@@ -2915,8 +2972,9 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                         id: assignedNodeId,
                         status: "registered",
                         accessPolicy: enrollAccessPolicyOverride ?? enrollReq.accessPolicy,
-                        egressPolicy: enrollReq.egressPolicy,
-                        tier2Eligible: true
+                        egressPolicy: enrollEgressPolicyOverride ?? enrollReq.egressPolicy,
+                        tier2Eligible: true,
+                        ownerUserId: enrollOwnerUserId
                     )
                 )
                 if let data = try? encoder.encode(resp) {
@@ -2990,7 +3048,12 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                 writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"rate limited"}"#)
                 return
             }
-            let resp = MacComputePollResponse(job: pollAction.1)
+            // Like the real backend, state who each job is for unless a test already did.
+            var job = pollAction.1
+            if job != nil, job?.requester == nil {
+                job?.requester = MacComputeJobRequester(userId: Self.ownerUserId, scope: "personal")
+            }
+            let resp = MacComputePollResponse(job: job)
             if let data = try? encoder.encode(resp) {
                 writeHTTPResponse(fd, status: 200, body: data)
             }

@@ -290,9 +290,112 @@ final class HostTrustRegressionTests: XCTestCase {
         XCTAssertTrue(posture.blockingReasons.contains("vm-tier2-lockdown-not-enforced"))
 
         let virtualized = try await makeDaemon(driver: .virtualization).collectLivePosture()
-        XCTAssertTrue(virtualized.vmLockdownCompliant)
-        XCTAssertTrue(virtualized.userspaceNetworkIsolated)
-        XCTAssertTrue(virtualized.egressRelayEnforced)
+        XCTAssertEqual(posture.jobIsolation, .osSandbox)
+        // VMs boot, but nothing can run a job inside one yet.
+        XCTAssertEqual(virtualized.jobIsolation, .noJobs)
+        XCTAssertFalse(virtualized.vmLockdownCompliant)
+        XCTAssertFalse(virtualized.userspaceNetworkIsolated)
+        XCTAssertFalse(virtualized.egressRelayEnforced)
+    }
+
+    func testOnlyTheWorkerSaysWhereJobsRun() throws {
+        let host = HostSecurityVerifier.collectPosture()
+        XCTAssertEqual(host.jobIsolation, .noJobs)
+        XCTAssertFalse(host.vmLockdownCompliant)
+        XCTAssertFalse(host.tier2Eligible)
+
+        let json = try XCTUnwrap(String(data: JSONEncoder().encode(host), encoding: .utf8))
+        XCTAssertTrue(json.contains(#""jobIsolation":"none""#))
+    }
+
+    func testOwnerOnlyWorkerRefusesEveryoneButItsOwner() {
+        func refusal(
+            node: String = "node-1",
+            kind: String = "exec",
+            requester: MacComputeJobRequester?,
+            owner: String? = "42",
+            policy: WorkerAccessPolicy = .ownerOnly
+        ) -> String? {
+            let job = MacComputeJobView(id: "j", leaseId: "l", nodeId: node, kind: kind, requester: requester)
+            return WorkerDaemon.ownerOnlyRefusal(for: job, nodeId: "node-1", ownerUserId: owner, accessPolicy: policy)
+        }
+        let owner = MacComputeJobRequester(userId: "42", scope: "personal")
+
+        XCTAssertNil(refusal(requester: owner))
+        XCTAssertNotNil(refusal(requester: MacComputeJobRequester(userId: "43", scope: "personal")), "another account")
+        XCTAssertNotNil(refusal(requester: MacComputeJobRequester(userId: "42", scope: "company")), "shared company account")
+        XCTAssertNotNil(refusal(requester: MacComputeJobRequester(userId: "42", scope: "")), "unknown scope")
+        XCTAssertNotNil(refusal(requester: nil), "request with the account removed")
+        XCTAssertNotNil(refusal(node: "node-2", requester: owner), "request moved from another node")
+        XCTAssertNotNil(refusal(requester: owner, owner: nil), "backend too old to state the owner")
+        XCTAssertNotNil(refusal(requester: MacComputeJobRequester(userId: "", scope: "personal"), owner: ""))
+
+        for teardown in ["stop_vm", "delete_vm"] {
+            XCTAssertNil(refusal(kind: teardown, requester: nil), "cleanup after a lease that lost its owner")
+            XCTAssertNotNil(refusal(node: "node-2", kind: teardown, requester: nil))
+            XCTAssertNotNil(refusal(kind: teardown, requester: nil, owner: nil))
+            XCTAssertNotNil(refusal(kind: teardown, requester: MacComputeJobRequester(userId: "43", scope: "personal")))
+            XCTAssertNotNil(refusal(kind: teardown, requester: MacComputeJobRequester(userId: "42", scope: "company")))
+        }
+        for kind in ["start_vm", "write_file", "read_file", "checkpoint", "STOP_VM", ""] {
+            XCTAssertNotNil(refusal(kind: kind, requester: nil), "\(kind) without an account")
+        }
+    }
+
+    func testNoNetworkPolicyIsLimitedToOwnerOnlySandboxWorkers() {
+        let base = ["--backend-url", "https://api.example.test", "--egress-policy", "none"]
+        let env = ["DITTO_API_TOKEN": "test-token"]
+        func accepted(_ extra: [String]) -> Bool {
+            if case .success = WorkerCommand.parse(base + extra, environment: env) { return true }
+            return false
+        }
+        XCTAssertTrue(accepted(["--driver", "sandboxed-workspace"]))
+        XCTAssertFalse(accepted([]), "virtualization")
+        XCTAssertFalse(accepted(["--driver", "sandboxed-workspace", "--enable-desktop"]))
+        XCTAssertFalse(accepted(["--access-policy", "public_pool"]))
+        XCTAssertFalse(EgressPolicy.noNetwork.isCurrentlyAuthorized)
+
+        XCTAssertFalse(accepted(["--driver", "sandboxed-workspace", "--self-test-relay"]))
+        XCTAssertTrue(accepted(["--driver", "sandboxed-workspace", "--use-host-identity"]))
+        XCTAssertFalse(accepted(["--driver", "sandboxed-workspace", "--use-host-identity", "--sandbox"]))
+
+        XCTAssertThrowsError(try VMNetworkPolicy(mode: .isolated, egressPolicy: .noNetwork).validate())
+        XCTAssertThrowsError(try VMNetworkPolicy(mode: .egressTunnel, egressPolicy: .noNetwork).validate())
+        XCTAssertNoThrow(try VMNetworkPolicy(mode: .none, egressPolicy: .noNetwork).validate())
+    }
+
+    func testTier2NeedsAStatedVirtualMachine() throws {
+        let host = HostSecurityVerifier.collectPosture(jobIsolation: .virtualMachine)
+        func reasons(_ change: (inout HostSecurityPosture) -> Void) -> [String] {
+            var posture = host
+            change(&posture)
+            return posture.blockingReasons(for: .tier2Confidential)
+        }
+        let prefix = "job-isolation-not-virtual-machine"
+        XCTAssertFalse(reasons { _ in }.contains { $0.hasPrefix(prefix) })
+        for isolation in [JobIsolation.osSandbox, .ownerDesktop, .noJobs, nil] {
+            // Claiming lockdown does not help a posture that says jobs run elsewhere.
+            let found = reasons { $0.jobIsolation = isolation; $0.vmLockdownCompliant = true }
+            XCTAssertTrue(found.contains { $0.hasPrefix(prefix) }, String(describing: isolation))
+        }
+    }
+
+    func testAttestationsWithoutJobIsolationStillVerifyAndUnknownValuesAreNotTrusted() throws {
+        var posture = HostSecurityVerifier.collectPosture()
+        posture.jobIsolation = nil
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let old = try encoder.encode(posture)
+        XCTAssertFalse(try XCTUnwrap(String(data: old, encoding: .utf8)).contains("jobIsolation"))
+        XCTAssertEqual(try encoder.encode(decoder.decode(HostSecurityPosture.self, from: old)), old)
+
+        posture.jobIsolation = .virtualMachine
+        let future = try XCTUnwrap(String(data: encoder.encode(posture), encoding: .utf8))
+            .replacingOccurrences(of: "virtual-machine", with: "something-new")
+        XCTAssertNil(try decoder.decode(HostSecurityPosture.self, from: Data(future.utf8)).jobIsolation)
     }
 
     func testIdentityKeyDirectoryIsOutsideLeaseRoot() {

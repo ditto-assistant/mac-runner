@@ -83,6 +83,7 @@ final class Tier2ConfidentialSecurityTests: XCTestCase {
             secureEnclaveAvailable: true,
             secureEnclaveKeyBacked: seKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            jobIsolation: .virtualMachine,
             expectedTeamID: teamID
         )
     }

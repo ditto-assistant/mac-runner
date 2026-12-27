@@ -1585,6 +1585,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
             secureEnclaveAvailable: true,
             secureEnclaveKeyBacked: true,
             vmLockdownCompliant: true,
+            jobIsolation: .virtualMachine,
             userspaceNetworkIsolated: userspaceNetworkIsolated,
             egressRelayEnforced: egressRelayEnforced,
             egressPolicy: egressPolicy,

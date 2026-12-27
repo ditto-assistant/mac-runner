@@ -290,7 +290,9 @@ final class LifecycleIntegrityRegressionTests: XCTestCase {
                 attestationCertificateChainValid: false
             ),
             secureEnclaveAvailable: true,
-            secureEnclaveKeyBacked: true
+            secureEnclaveKeyBacked: true,
+            vmLockdownCompliant: true,
+            jobIsolation: .virtualMachine
         )
     }
 }

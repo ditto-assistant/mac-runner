@@ -1270,7 +1270,6 @@ enum CLIHandler {
             let posture = HostSecurityVerifier.collectPosture(
                 attestationService: attestationService,
                 enforceDenyAttach: false,
-                vmLockdownCompliant: true,
                 expectedTeamID: command.expectedTeamID
             )
             let report = try attestationService.attest(
@@ -1329,7 +1328,6 @@ enum CLIHandler {
         let posture = HostSecurityVerifier.collectPosture(
             attestationService: attestationService,
             enforceDenyAttach: false,
-            vmLockdownCompliant: true,
             expectedTeamID: command.expectedTeamID,
             mdmAttestationCertPath: command.mdmCertPath,
             mdmPinnedRootCertPath: command.mdmRootCertPath

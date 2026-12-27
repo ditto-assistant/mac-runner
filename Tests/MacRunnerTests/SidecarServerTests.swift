@@ -95,6 +95,7 @@ final class SidecarServerTests: XCTestCase {
                     secureEnclaveAvailable: true,
                     secureEnclaveKeyBacked: (try? service.keyBacking) == .secureEnclave,
                     vmLockdownCompliant: true,
+                    jobIsolation: .virtualMachine,
                     expectedTeamID: teamID
                 )
             },
@@ -314,7 +315,9 @@ final class SidecarServerTests: XCTestCase {
         XCTAssertEqual(attestRes.statusCode, 200)
         let report = try decoder.decode(AttestationReport.self, from: attestRes.body)
         XCTAssertEqual(report.payload.challengeNonce, "live-challenge-nonce-9876")
-        XCTAssertEqual(report.payload.securityTier, .tier2Confidential)
+        // The requested tier is granted only when the host earned it; CI has no Secure Enclave.
+        let earned = try XCTUnwrap(report.payload.hostSecurityPosture).highestEligibleTier
+        XCTAssertEqual(report.payload.securityTier, min(.tier2Confidential, earned))
         XCTAssertNotNil(report.payload.hostSecurityPosture)
         XCTAssertTrue(
             HardwareAttestationService.verify(report, expectedChallenge: "live-challenge-nonce-9876"),

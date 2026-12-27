@@ -677,17 +677,20 @@ struct WorkerCommand: Equatable {
     var vmBaseImagePath: String?
     var vmHardwareModelPath: String?
     var vmAuxStoragePath: String?
+    /// Use the sidecar's node identity instead of one kept beside the lease root.
+    var useHostIdentity: Bool = false
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
                                                       --accept-compute-risks
                                                       [--access-policy owner_only|public_pool]
-                                                      [--egress-policy ditto_relay]
+                                                      [--egress-policy ditto_relay|none]
                                                       [--driver virtualization|sandboxed-workspace]
                                                       [--enable-desktop] [--desktop-tunnel-port <0-65535>]
                                                       [--vm-base-image <path>] [--vm-hardware-model <path>] [--vm-aux-storage <path>]
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
+                                                      [--use-host-identity]
                                                       [--relay-ca-cert <path>]
                                                       [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
                                                       [--max-slots <1|2>] [--ready-file <path>]
@@ -722,6 +725,8 @@ struct WorkerCommand: Equatable {
         var vmBaseImagePath: String?
         var vmHardwareModelPath: String?
         var vmAuxStoragePath: String?
+        /// Use the sidecar's node identity instead of one kept beside the lease root.
+    var useHostIdentity: Bool = false
 
         var i = 0
         while i < args.count {
@@ -743,11 +748,11 @@ struct WorkerCommand: Equatable {
                 i += 2
             case "--egress-policy":
                 guard i + 1 < args.count else {
-                    return .failure(.message("--egress-policy requires a value (ditto_relay)"))
+                    return .failure(.message("--egress-policy requires a value (ditto_relay or none)"))
                 }
                 let rawPolicy = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard let parsed = EgressPolicy(rawValue: rawPolicy) else {
-                    return .failure(.message("--egress-policy must be 'ditto_relay' (invalid value '\(args[i + 1])')"))
+                    return .failure(.message("--egress-policy must be 'ditto_relay' or 'none' (invalid value '\(args[i + 1])')"))
                 }
                 do {
                     try parsed.validateForCurrentRuntime()
@@ -778,6 +783,9 @@ struct WorkerCommand: Equatable {
                 }
                 leaseRoot = args[i + 1]
                 i += 2
+            case "--use-host-identity":
+                useHostIdentity = true
+                i += 1
             case "--egress-relay":
                 guard i + 1 < args.count else {
                     return .failure(.message("--egress-relay requires host:port"))
@@ -891,6 +899,18 @@ struct WorkerCommand: Equatable {
         if accessPolicy == .publicPool, driver != .virtualization {
             return .failure(.message(WorkerDaemon.publicPoolDriverMessage))
         }
+        if egressPolicy == .noNetwork,
+           accessPolicy != .ownerOnly || driver != .sandboxedWorkspace || enableDesktop || selfTestRelay {
+            return .failure(.message(WorkerDaemon.noNetworkPolicyMessage))
+        }
+        // The host identity lives under /Users, which every job profile and the outer sandbox deny.
+        if useHostIdentity, sandbox {
+            return .failure(.message("--use-host-identity cannot be combined with --sandbox"))
+        }
+        if useHostIdentity, !WorkerSandbox.canonicalPath(HardwareAttestationService.defaultStorageDirectory().path)
+            .hasPrefix("/Users/") {
+            return .failure(.message("--use-host-identity requires a home directory under /Users"))
+        }
         if accessPolicy == .publicPool, sandboxProfilePath != nil {
             return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
         }
@@ -926,7 +946,8 @@ struct WorkerCommand: Equatable {
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,
             vmHardwareModelPath: vmHardwareModelPath,
-            vmAuxStoragePath: vmAuxStoragePath
+            vmAuxStoragePath: vmAuxStoragePath,
+            useHostIdentity: useHostIdentity
         ))
     }
 
@@ -948,6 +969,7 @@ struct WorkerCommand: Equatable {
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath,
             relayTLSCACertPath: relayTLSCACertPath,
+            attestationStorageDirectory: useHostIdentity ? HardwareAttestationService.defaultStorageDirectory() : nil,
             enableDesktop: enableDesktop,
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,
