@@ -49,9 +49,24 @@ struct SN118Heartbeat: Encodable, Equatable {
 }
 
 /// Lists this Mac on SN118 and keeps it listed. Sends only public node facts and signatures:
-/// it never holds the Ditto API token.
+/// it never holds the Ditto API token. Replies are untrusted, so it follows no redirect, reads a
+/// bounded reply in bounded time, and signs only a well-formed challenge.
 actor SN118NodeClient {
     static let defaultBaseURL = URL(string: "https://api.dittobench.ai")!
+    static let maxReplyBytes = 64 * 1024
+    private static let maxSequence = (Int64(1) << 53) - 1
+
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
 
     private struct ChallengeRequest: Encodable {
         var miner_hotkey: String
@@ -85,15 +100,22 @@ actor SN118NodeClient {
     private var lastSequence: Int64 = 0
     private(set) var isRegistered = false
 
-    init(baseURL: URL = SN118NodeClient.defaultBaseURL, hotkey: String, attestationService: HardwareAttestationService) {
+    init(
+        baseURL: URL = SN118NodeClient.defaultBaseURL,
+        hotkey: String,
+        attestationService: HardwareAttestationService,
+        timeout: TimeInterval = 15
+    ) {
         self.baseURL = baseURL
         self.hotkey = hotkey
         self.attestationService = attestationService
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
         configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
         configuration.urlCache = nil
-        session = URLSession(configuration: configuration)
+        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 
     deinit {
@@ -102,16 +124,24 @@ actor SN118NodeClient {
 
     /// SS58 hotkeys are base58, so this also keeps line breaks out of the signed message.
     static func isValidHotkey(_ value: String) -> Bool {
-        value.range(of: "^[1-9A-HJ-NP-Za-km-z]{40,60}$", options: .regularExpression) != nil
+        value.range(of: #"\A[1-9A-HJ-NP-Za-km-z]{40,60}\z"#, options: .regularExpression) != nil
+    }
+
+    static func isValidChallenge(_ value: String) -> Bool {
+        value.range(of: #"\A[0-9a-f]{64}\z"#, options: .regularExpression) != nil
     }
 
     func register(
         capabilities: HostCapabilities,
+        availableSlots: Int,
         maxSlots: Int,
         attest: @Sendable (_ challenge: String) async throws -> AttestationReport
     ) async throws {
         let issued = try await post("challenge", ChallengeRequest(miner_hotkey: hotkey))
         let challenge = try JSONDecoder().decode(ChallengeResponse.self, from: issued).challenge
+        guard Self.isValidChallenge(challenge) else {
+            throw WorkerDaemonError.decodingError(path: "challenge", detail: "SN118 sent a malformed challenge")
+        }
         _ = try await post("register", RegisterRequest(
             miner_hotkey: hotkey,
             challenge: challenge,
@@ -122,7 +152,7 @@ actor SN118NodeClient {
                 unified_memory_bytes: capabilities.unifiedMemoryBytes,
                 total_physical_cores: capabilities.totalPhysicalCores,
                 max_vm_slots: maxSlots,
-                available_vm_slots: maxSlots
+                available_vm_slots: max(0, min(availableSlots, maxSlots))
             )
         ))
         isRegistered = true
@@ -134,6 +164,8 @@ actor SN118NodeClient {
             _ = try await post("heartbeat", beat)
         } catch let error as WorkerDaemonError {
             if case .httpError(404, _, _, _) = error { isRegistered = false }
+            // Refused as not current: this clock was wrong, so do not count up from it.
+            if case .httpError(403, _, _, _) = error { lastSequence = 0 }
             throw error
         }
     }
@@ -144,7 +176,8 @@ actor SN118NodeClient {
         draining: Bool = false,
         now: Date = Date()
     ) throws -> SN118Heartbeat {
-        lastSequence = max(lastSequence + 1, Int64(now.timeIntervalSince1970 * 1000))
+        let clock = Int64(min(max(now.timeIntervalSince1970 * 1000, 1), Double(Self.maxSequence)))
+        lastSequence = min(max(lastSequence + 1, clock), Self.maxSequence)
         var beat = SN118Heartbeat(
             nodeId: try attestationService.nodeID(),
             minerHotkey: hotkey,
@@ -159,20 +192,33 @@ actor SN118NodeClient {
 
     private func post(_ action: String, _ body: some Encodable) async throws -> Data {
         let path = "/api/v1/mac-compute/\(action)"
-        var request = URLRequest(url: baseURL.appendingPathComponent(path))
+        let isLoopback = baseURL.host == "127.0.0.1"
+        guard baseURL.scheme == "https" || (baseURL.scheme == "http" && isLoopback),
+              let url = URL(string: path, relativeTo: baseURL) else {
+            throw WorkerDaemonError.invalidBackendURL("SN118 address must use https")
+        }
+        var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         request.httpBody = try encoder.encode(body)
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < Self.maxReplyBytes else {
+                bytes.task.cancel()
+                throw WorkerDaemonError.decodingError(path: path, detail: "SN118 reply is too large")
+            }
+            data.append(byte)
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw WorkerDaemonError.httpError(
                 statusCode: status,
                 path: path,
-                message: String(decoding: data.prefix(512), as: UTF8.self)
+                message: String(decoding: data.prefix(200), as: UTF8.self).filter { !$0.isNewline }
             )
         }
         return data

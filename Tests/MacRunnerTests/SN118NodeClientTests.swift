@@ -61,6 +61,27 @@ final class SN118NodeClientTests: XCTestCase {
         XCTAssertEqual(drain.availableVmSlots, 0)
     }
 
+    func testOnlyAWellFormedChallengeIsSigned() {
+        let good = String(repeating: "0a", count: 32)
+        XCTAssertTrue(SN118NodeClient.isValidChallenge(good))
+        for bad in ["", good + "\n", good.uppercased(), String(good.dropLast()), good + "0"] {
+            XCTAssertFalse(SN118NodeClient.isValidChallenge(bad), bad)
+        }
+    }
+
+    func testExtremeClocksStayInRange() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sn118-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SN118NodeClient(
+            hotkey: hotkey,
+            attestationService: HardwareAttestationService(storageDirectory: directory, forceSoftwareFallback: true)
+        )
+        for clock in [Date.distantPast, Date.distantFuture, Date(timeIntervalSince1970: 1e30)] {
+            let beat = try await client.signedHeartbeat(availableSlots: 1, maxSlots: 1, now: clock)
+            XCTAssertTrue((1...9_007_199_254_740_991).contains(beat.sequence))
+        }
+    }
+
     func testWireFieldNames() throws {
         let beat = SN118Heartbeat(nodeId: "n", minerHotkey: "h", availableVmSlots: 0, maxVmSlots: 1, sequence: 1)
         let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(beat)) as? [String: Any]
@@ -77,7 +98,7 @@ final class SN118NodeClientTests: XCTestCase {
             return XCTFail("valid hotkey refused")
         }
         XCTAssertEqual(command.toDaemonConfig().sn118Hotkey, hotkey)
-        for bad in ["", "short", hotkey + "\nnode_id=x", String(repeating: "0", count: 48)] {
+        for bad in ["", "short", hotkey + "\n", hotkey + "\nnode_id=x", String(repeating: "0", count: 48)] {
             if case .success = WorkerCommand.parse(base + [bad], environment: env) { XCTFail("accepted '\(bad)'") }
         }
     }

@@ -2019,6 +2019,7 @@ actor WorkerDaemon {
     private let desktopController: OwnerDesktopController?
     private let relayTLSTrustAnchors: [SecCertificate]?
     private let sn118: SN118NodeClient?
+    private var sn118Report: Task<Void, Never>?
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
@@ -2445,20 +2446,44 @@ actor WorkerDaemon {
                 logger("[mac-runner worker] drain warning for nodeId=\(activeNodeId): \(error.localizedDescription)")
             }
         }
-        if let sn118, await sn118.isRegistered {
-            do {
-                try await sn118.heartbeat(availableSlots: 0, maxSlots: config.maxSlots, draining: true)
-            } catch {
-                logger("[mac-runner worker] SN118 drain warning: \(error.localizedDescription)")
-            }
-        }
         await executor.cleanupAllLeases()
         await teardownTransport()
+        await leaveSN118()
     }
 
-    /// SN118 only lists this Mac, so its failures never stop or delay jobs.
+    /// Tells SN118 this Mac is going away, after everything that matters is done and for at most
+    /// three seconds.
+    private func leaveSN118() async {
+        sn118Report?.cancel()
+        await sn118Report?.value
+        guard let sn118, await sn118.isRegistered else { return }
+        let maxSlots = config.maxSlots
+        let farewell = Task { try await sn118.heartbeat(availableSlots: 0, maxSlots: maxSlots, draining: true) }
+        let limit = Task {
+            try await Task.sleep(nanoseconds: 3_000_000_000)
+            farewell.cancel()
+        }
+        defer { limit.cancel() }
+        do {
+            try await farewell.value
+        } catch {
+            logger("[mac-runner worker] SN118 drain warning: \(error.localizedDescription)")
+        }
+    }
+
+    /// SN118 only lists this Mac, so reports run on their own, one at a time, and nothing waits
+    /// for them. They start once the worker is ready for jobs.
+    private func startSN118Report(activeSlots: Int) {
+        guard sn118 != nil, sn118Report == nil, readyStatus != nil, !stopRequested, !config.selfTestRelay else { return }
+        sn118Report = Task {
+            await reportToSN118(activeSlots: activeSlots)
+            sn118Report = nil
+        }
+    }
+
     private func reportToSN118(activeSlots: Int) async {
-        guard let sn118, !stopRequested else { return }
+        guard let sn118 else { return }
+        let availableSlots = config.maxSlots - activeSlots
         do {
             if await !sn118.isRegistered {
                 let capabilities = HardwareProbeService.collectCapabilities(
@@ -2466,12 +2491,16 @@ actor WorkerDaemon {
                     configuredMaxVMSlots: config.maxSlots,
                     operatingMode: .dedicated
                 )
-                try await sn118.register(capabilities: capabilities, maxSlots: config.maxSlots) { challenge in
+                try await sn118.register(
+                    capabilities: capabilities,
+                    availableSlots: availableSlots,
+                    maxSlots: config.maxSlots
+                ) { challenge in
                     try await self.buildAttestation(challenge: challenge, activeSlots: activeSlots).2
                 }
                 logger("[mac-runner worker] listed on SN118")
             }
-            try await sn118.heartbeat(availableSlots: config.maxSlots - activeSlots, maxSlots: config.maxSlots)
+            try await sn118.heartbeat(availableSlots: availableSlots, maxSlots: config.maxSlots)
         } catch {
             logger("[mac-runner worker] SN118 warning: \(error.localizedDescription)")
         }
@@ -2755,7 +2784,7 @@ actor WorkerDaemon {
         lastHeartbeatAt = Date()
         heartbeatFailureCount = 0
         heartbeatRetryNotBefore = nil
-        await reportToSN118(activeSlots: activeSlots)
+        startSN118Report(activeSlots: activeSlots)
     }
 
     // MARK: - Ready File
