@@ -2437,6 +2437,7 @@ actor WorkerDaemon {
     /// Gracefully drains the enrolled node on the backend and disconnects the userspace bridge & relay.
     func shutdown(reason: String = "worker_shutdown") async {
         stopRequested = true
+        sn118Report?.cancel()
         if !drained, let activeNodeId = nodeId {
             drained = true
             do {
@@ -2454,9 +2455,9 @@ actor WorkerDaemon {
     /// Tells SN118 this Mac is going away, after everything that matters is done and for at most
     /// three seconds.
     private func leaveSN118() async {
-        sn118Report?.cancel()
         await sn118Report?.value
-        guard let sn118, await sn118.isRegistered else { return }
+        // An earlier run may have listed this Mac, so say goodbye even if this run never registered.
+        guard let sn118, readyStatus != nil, !config.selfTestRelay else { return }
         let maxSlots = config.maxSlots
         let farewell = Task { try await sn118.heartbeat(availableSlots: 0, maxSlots: maxSlots, draining: true) }
         let limit = Task {

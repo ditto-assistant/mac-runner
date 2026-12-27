@@ -751,6 +751,12 @@ final class WorkerDaemonTests: XCTestCase {
             XCTAssertFalse(sn118.requests.contains { $0.contains("/register") }, "\(name): nothing was signed")
         }
         XCTAssertTrue(bait.requests.isEmpty, "a redirect was followed")
+
+        // It could not register, but an earlier run may have, so it still says goodbye.
+        let broken = try FakeSN118Server(.raw("HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n"))
+        defer { broken.stop() }
+        _ = try await runListedWorker(sn118: broken, settle: 0.3)
+        XCTAssertTrue(broken.requests.last?.contains(#""draining":true"#) == true)
     }
 
     private func ownerOnlyConfig(backendPort: UInt16, leases: String) -> WorkerDaemonConfig {

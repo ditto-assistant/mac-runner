@@ -142,6 +142,8 @@ actor SN118NodeClient {
         guard Self.isValidChallenge(challenge) else {
             throw WorkerDaemonError.decodingError(path: "challenge", detail: "SN118 sent a malformed challenge")
         }
+        // Building the report takes a while, so do not start it for a worker that is stopping.
+        try Task.checkCancellation()
         _ = try await post("register", RegisterRequest(
             miner_hotkey: hotkey,
             challenge: challenge,
