@@ -375,7 +375,9 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                 // Both the answer and the timer run on this VM's queue, so only the first one counts.
                 // A guest that never completes the connection must not hold up the worker.
                 let answer = FirstAnswer(continuation)
-                handle.queue.asyncAfter(deadline: .now() + Self.connectTimeout) {
+                // The callback must not keep the VM itself alive.
+                let queue = handle.queue
+                queue.asyncAfter(deadline: .now() + Self.connectTimeout) {
                     answer.resume(.failure(GuestChannelError.timedOut))
                 }
                 device.connect(toPort: GuestProtocol.port) { result in
@@ -385,7 +387,6 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                         return
                     }
                     let held = HeldConnection(connection)
-                    let queue = handle.queue
                     let copy = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 0)
                     guard copy >= 0 else {
                         connection.close()

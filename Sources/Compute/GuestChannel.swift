@@ -37,9 +37,14 @@ enum GuestProtocol {
     /// Job kinds the guest runs. Starting and stopping the VM is the host's work.
     static let jobKinds: Set<String> = ["exec", "write_file", "read_file"]
     static let maxRequestBytes = 32 * 1024 * 1024
-    static let maxErrorCharacters = 4096
+    static let maxErrorBytes = 4096
     /// Each output is at most 2 MiB. A byte that is not UTF-8 becomes three bytes.
     static let maxOutputBytes = 3 * SandboxedWorkspaceExecutor.maxExecOutputBytes
+
+    /// Cuts by bytes: one visible character can be megabytes of combining marks.
+    static func shortened(_ error: String) -> String {
+        error.utf8.count <= maxErrorBytes ? error : String(decoding: error.utf8.prefix(maxErrorBytes), as: UTF8.self)
+    }
 
     /// The largest honest reply: two outputs whose every byte needs six for JSON, or one encoded file.
     static func maxReplyBytes(for kind: String?) -> Int {
@@ -166,7 +171,10 @@ final class GuestStream: @unchecked Sendable {
     }
 
     func send(_ message: some Encodable, limit: Int, deadline: ContinuousClock.Instant) throws {
-        let body = try JSONEncoder().encode(message)
+        let encoder = JSONEncoder()
+        // Escaped slashes could double the size of an encoded file.
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let body = try encoder.encode(message)
         guard body.count <= limit else { throw GuestChannelError.frameTooLarge(body.count) }
         var frame = withUnsafeBytes(of: UInt32(body.count).bigEndian) { Data($0) }
         frame.append(body)
@@ -243,7 +251,7 @@ enum GuestClient {
                 guard let result = reply.result else { throw GuestChannelError.malformed("no result") }
                 return .completed(try result.value(for: job.kind))
             case "failed":
-                return .failed(String((reply.error ?? "The job failed inside the VM").prefix(GuestProtocol.maxErrorCharacters)))
+                return .failed(GuestProtocol.shortened(reply.error ?? "The job failed inside the VM"))
             default:
                 throw GuestChannelError.malformed("unknown status")
             }
@@ -269,12 +277,13 @@ enum GuestClient {
 
     private static func exchange(_ request: GuestRequest, over stream: GuestStream, replyTimeout: Duration) async throws -> GuestReply {
         let reply = try await onBlockingQueue(stream) {
-            let sendDeadline = ContinuousClock.now + min(sendTimeout, replyTimeout)
-            try stream.send(request, limit: GuestProtocol.maxRequestBytes, deadline: sendDeadline)
+            let started = ContinuousClock.now
+            try stream.send(request, limit: GuestProtocol.maxRequestBytes, deadline: started + min(sendTimeout, replyTimeout))
             return try stream.receive(
                 GuestReply.self,
                 limit: GuestProtocol.maxReplyBytes(for: request.job?.kind),
-                deadline: ContinuousClock.now + replyTimeout
+                // A readiness check has one limit for both ways. A job's limit starts once it is sent.
+                deadline: (request.job == nil ? started : .now) + replyTimeout
             )
         }
         guard reply.version == GuestProtocol.version, reply.id == request.id else {
@@ -358,7 +367,7 @@ struct GuestAgent: Sendable {
             id: request.id,
             status: outcome.status,
             result: GuestResult(outcome.result),
-            error: outcome.error.map { String($0.prefix(GuestProtocol.maxErrorCharacters)) }
+            error: outcome.error.map(GuestProtocol.shortened)
         )
     }
 

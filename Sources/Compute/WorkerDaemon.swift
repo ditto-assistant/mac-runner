@@ -1873,6 +1873,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         var vmID: UUID?
         var state = State.starting
         var cancelled = false
+        var guestWait: Task<Void, Error>?
     }
     private var leases: [String: Lease] = [:]
 
@@ -2015,26 +2016,34 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             try checkWanted()
             _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
             try checkWanted()
-            if guestJobsEnabled { try await waitForGuest(created.id, checkWanted: checkWanted) }
+            if guestJobsEnabled {
+                let wait = Task { try await self.waitForGuest(created.id) }
+                leases[leaseId]?.guestWait = wait
+                try await wait.value
+                try checkWanted()
+            }
             await desktopController?.recordVMDevicesAttached(leaseId: leaseId, plan: plan)
             try checkWanted()
             leases[leaseId]?.state = .ready
         } catch {
             await desktopController?.recordVMDevicesDetached(leaseId: leaseId)
-            try? await remove(leaseId)
+            try? await remove(leaseId, token: lease.token)
             throw error
         }
     }
 
-    /// Ends a lease in any state. A start in progress is told to stop and removes its own VM.
+    /// Ends a lease in any state. A start in progress is told to stop and removes its own VM. Only the
+    /// lease that exists now is ended, never a later one with the same name.
     private func end(_ leaseId: String) async throws {
+        guard let token = leases[leaseId]?.token else { return }
         let deadline = ContinuousClock.now + .seconds(30)
-        while let lease = leases[leaseId] {
+        while let lease = leases[leaseId], lease.token == token {
             switch lease.state {
             case .ready, .stuck:
-                try await remove(leaseId)
+                try await remove(leaseId, token: token)
             case .starting, .stopping:
                 leases[leaseId]?.cancelled = true
+                lease.guestWait?.cancel()
                 guard ContinuousClock.now < deadline else {
                     throw WorkerDaemonError.driverError("The VM is still starting or stopping; try again")
                 }
@@ -2044,21 +2053,21 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     }
 
     /// Destroys the lease's VM. If that fails the lease stays, unusable, so it can be tried again.
-    private func remove(_ leaseId: String) async throws {
-        guard let lease = leases[leaseId] else { return }
+    private func remove(_ leaseId: String, token: UUID) async throws {
+        guard let lease = leases[leaseId], lease.token == token else { return }
         leases[leaseId]?.state = .stopping
         do {
             if let vmID = lease.vmID {
                 try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
             }
-            leases.removeValue(forKey: leaseId)
+            if leases[leaseId]?.token == token { leases.removeValue(forKey: leaseId) }
         } catch {
-            leases[leaseId]?.state = .stuck
+            if leases[leaseId]?.token == token { leases[leaseId]?.state = .stuck }
             throw error
         }
     }
 
-    private func waitForGuest(_ id: UUID, checkWanted: () throws -> Void) async throws {
+    private func waitForGuest(_ id: UUID) async throws {
         let deadline = ContinuousClock.now + guestStartTimeout
         while true {
             do {
@@ -2067,7 +2076,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 try await GuestClient.ping(over: try await vmManager.openGuestStream(id: id), timeout: min(.seconds(5), left))
                 return
             } catch {
-                try checkWanted()
+                try Task.checkCancellation()
                 guard ContinuousClock.now + .milliseconds(500) < deadline else { throw error }
                 try await Task.sleep(for: .milliseconds(500))
             }
@@ -2075,9 +2084,13 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     }
 
     func cleanupAllLeases() async {
-        for leaseId in Array(leases.keys) {
-            try? await end(leaseId)
+        // Its own tasks, so that cancelling the caller cannot cut the cleanup short.
+        let ending = leases.keys.map { leaseId in
+            Task {
+                do { try await self.end(leaseId) } catch { try? await self.end(leaseId) }
+            }
         }
+        for task in ending { await task.value }
         await desktopController?.clearAllAttachedVMDevices()
     }
 }

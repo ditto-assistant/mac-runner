@@ -70,6 +70,18 @@ final class GuestChannelTests: XCTestCase {
         XCTAssertNil(received.first?.requester, "or who asked")
     }
 
+    /// Base64 of 0xFF bytes is all slashes, the worst case for JSON.
+    func testTheLargestFileFits() async throws {
+        let content = Data(repeating: 0xFF, count: SandboxedWorkspaceExecutor.hardMaxReadBytes).base64EncodedString()
+        let expected = WorkerJobOutcome.completed(.object(["dataBase64": .string(content), "truncated": .bool(true)]))
+        let pair = try Self.socketPair()
+        let guest = try GuestStream(descriptor: pair.guest)
+        let agent = Task { await GuestAgent(executor: FakeExecutor(expected)).answer(guest) }
+        let got = await GuestClient.run(job("read_file"), over: pair.host)
+        await agent.value
+        XCTAssertEqual(got, expected, got.error ?? "")
+    }
+
     func testReadinessCheckRunsNothing() async throws {
         let executor = FakeExecutor(.failed("must not run"))
         let pair = try Self.socketPair()
@@ -131,7 +143,10 @@ final class GuestChannelTests: XCTestCase {
 
         let long = #"{"version":1,"id":"job-1","status":"failed","error":""# + String(repeating: "x", count: 100_000) + #""}"#
         let failed = try await outcome(whenGuestSends: frame(long))
-        XCTAssertEqual(failed.error?.count, GuestProtocol.maxErrorCharacters)
+        XCTAssertEqual(failed.error?.utf8.count, GuestProtocol.maxErrorBytes)
+        let marks = #"{"version":1,"id":"job-1","status":"failed","error":"a"# + String(repeating: "\u{301}", count: 100_000) + #""}"#
+        let oneCharacter = try await outcome(whenGuestSends: frame(marks))
+        XCTAssertLessThan(oneCharacter.error?.utf8.count ?? .max, GuestProtocol.maxErrorBytes + 8)
         for file in [#"{"dataBase64":"***"}"#, #"{}"#] {
             let read = try await outcome(
                 whenGuestSends: frame(#"{"version":1,"id":"job-1","status":"completed","result":"# + file + "}"),
@@ -286,7 +301,10 @@ final class GuestChannelTests: XCTestCase {
 
             let began = Date()
             if viaCleanup {
-                await executor.cleanupAllLeases()
+                // Cleanup finishes even when the task that asked for it is cancelled.
+                let cleanup = Task { await executor.cleanupAllLeases() }
+                cleanup.cancel()
+                await cleanup.value
             } else {
                 let deleted = await executor.execute(job: job("delete_vm"))
                 XCTAssertEqual(deleted.status, "completed", deleted.error ?? "")
