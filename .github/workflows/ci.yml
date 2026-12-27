@@ -40,6 +40,10 @@ jobs:
           swift build --disable-sandbox
 
       - name: Test
+        # Normally about 2 minutes. Unbuffered output names the test that hangs.
+        timeout-minutes: 12
+        env:
+          NSUnbufferedIO: "YES"
         run: |
           ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
           swift test --disable-sandbox
