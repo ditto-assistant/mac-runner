@@ -138,6 +138,23 @@ private final class VZMachineLifecycleDelegate: NSObject, VZVirtualMachineDelega
     }
 }
 
+/// Resumes a continuation once. Used only on one VM's queue.
+private final class FirstAnswer: @unchecked Sendable {
+    private var continuation: CheckedContinuation<GuestStream, Error>?
+    init(_ continuation: CheckedContinuation<GuestStream, Error>) { self.continuation = continuation }
+    var isDone: Bool { continuation == nil }
+    func resume(_ result: Result<GuestStream, Error>) {
+        continuation?.resume(with: result)
+        continuation = nil
+    }
+}
+
+/// Keeps a connection open until it is closed on its VM's queue.
+private final class HeldConnection: @unchecked Sendable {
+    let connection: VZVirtioSocketConnection
+    init(_ connection: VZVirtioSocketConnection) { self.connection = connection }
+}
+
 /// Thread-safe handle wrapping a `VZVirtualMachine` and its dedicated dispatch queue.
 private final class VZMachineHandle: @unchecked Sendable {
     let machine: VZVirtualMachine
@@ -345,6 +362,8 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
     }
 
     /// Builds a hardened `VZVirtualMachineConfiguration` for a macOS 14+ guest.
+    static let connectTimeout: TimeInterval = 5
+
     func openGuestStream(id: UUID) async throws -> GuestStream {
         guard let handle = handles[id] else { throw GuestChannelError.unavailable("the VM is not running") }
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<GuestStream, Error>) in
@@ -353,19 +372,29 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
                     continuation.resume(throwing: GuestChannelError.unavailable("the VM was started without one"))
                     return
                 }
+                // Both the answer and the timer run on this VM's queue, so only the first one counts.
+                // A guest that never completes the connection must not hold up the worker.
+                let answer = FirstAnswer(continuation)
+                handle.queue.asyncAfter(deadline: .now() + Self.connectTimeout) {
+                    answer.resume(.failure(GuestChannelError.timedOut))
+                }
                 device.connect(toPort: GuestProtocol.port) { result in
-                    switch result {
-                    case .success(let connection):
-                        // The connection closes its descriptor when released, so use a copy.
-                        let copy = dup(connection.fileDescriptor)
-                        guard copy >= 0 else {
-                            continuation.resume(throwing: GuestChannelError.closed)
-                            return
-                        }
-                        continuation.resume(returning: GuestStream(descriptor: copy, owner: connection))
-                    case .failure(let error):
-                        continuation.resume(throwing: GuestChannelError.unavailable(error.localizedDescription))
+                    guard case .success(let connection) = result, !answer.isDone else {
+                        if case .success(let late) = result { late.close() }
+                        answer.resume(.failure(GuestChannelError.unavailable("the helper is not listening")))
+                        return
                     }
+                    let held = HeldConnection(connection)
+                    let queue = handle.queue
+                    let copy = fcntl(connection.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+                    guard copy >= 0 else {
+                        connection.close()
+                        answer.resume(.failure(GuestChannelError.closed))
+                        return
+                    }
+                    answer.resume(Result {
+                        try GuestStream(descriptor: copy) { queue.async { held.connection.close() } }
+                    })
                 }
             }
         }

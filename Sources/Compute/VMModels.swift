@@ -281,6 +281,9 @@ struct VMSecurityPolicy: Codable, Sendable, Equatable {
 
     /// Strict validation for Tier 2 Confidential leases.
     func validateForTier2Confidential(requireEgressTunnel: Bool = false) throws {
+        guard !allowGuestJobs else {
+            throw MacOSVMError.securityPolicyViolation("A Tier 2 VM must not let the host run jobs in it")
+        }
         try validateForMultiTenant()
         guard networkPolicy.attachmentKind != .hostNAT else {
             throw MacOSVMError.securityPolicyViolation(

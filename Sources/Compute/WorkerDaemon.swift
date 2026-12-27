@@ -1865,7 +1865,16 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     /// Runs jobs inside the VM. Off: no worker option turns it on until it is proven on a real VM.
     nonisolated let guestJobsEnabled: Bool
     private let guestStartTimeout: Duration
-    private var leaseToVMID: [String: UUID] = [:]
+
+    /// One lease's VM. Every `await` below lets other calls in, so each step checks `token` again.
+    private struct Lease {
+        enum State { case starting, ready, stopping, stuck }
+        let token = UUID()
+        var vmID: UUID?
+        var state = State.starting
+        var cancelled = false
+    }
+    private var leases: [String: Lease] = [:]
 
     init(
         maxSlots: Int = 2,
@@ -1884,6 +1893,9 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 "VirtualizationWorkerExecutor cannot enable interactive desktop in public_pool"
             )
         }
+        guard accessPolicy != .publicPool || !guestJobsEnabled else {
+            throw MacOSVMError.securityPolicyViolation("Jobs through the host-guest channel are owner_only")
+        }
         self.vmManager = vmManager ?? MacOSVMManager(maxConcurrentVMs: maxSlots)
         self.baseImagePath = baseImagePath
         self.hardwareModelPath = hardwareModelPath
@@ -1896,7 +1908,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     }
 
     var activeLeaseCount: Int {
-        leaseToVMID.count
+        leases.count
     }
 
     /// Selects the fail-closed `VMSecurityPolicy` for a newly provisioned VM:
@@ -1923,7 +1935,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             do {
                 let payload = try job.payload?.decodePayload(StartVMJobPayload.self)
                 let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: payload?.leaseId)
-                guard leaseToVMID[leaseId] == nil else {
+                guard leases[leaseId] == nil else {
                     return .failed("A VM is already running for lease '\(leaseId)'")
                 }
                 let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
@@ -1937,20 +1949,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                     quota: VMQuota(vcpus: vcpus, memoryBytes: memBytes, diskBytes: HostGuardrailPolicy.defaultMaxDiskBytesPerVM),
                     securityPolicy: securityPolicy
                 )
-                let created = try await vmManager.createVM(profile: profile, leaseID: UUID(uuidString: leaseId))
-                // Recorded first, so stopping the lease also removes a VM that failed to start.
-                leaseToVMID[leaseId] = created.id
-                do {
-                    _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
-                    if guestJobsEnabled { try await waitForGuest(created.id) }
-                } catch {
-                    if (try? await vmManager.destroyVM(namedOrID: created.id.uuidString, force: true)) != nil {
-                        leaseToVMID.removeValue(forKey: leaseId)
-                    }
-                    throw error
-                }
                 let plan = VMDeviceLockdownPlan.plan(for: profile)
-                await desktopController?.recordVMDevicesAttached(leaseId: leaseId, plan: plan)
+                try await start(leaseId, profile: profile, plan: plan)
                 return .completed(.object([
                     "leaseId": .string(leaseId),
                     "started": .bool(true),
@@ -1966,10 +1966,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
             do {
                 let payload = try job.payload?.decodePayload(LifecycleVMJobPayload.self)
                 let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: payload?.leaseId)
-                if let vmID = leaseToVMID[leaseId] {
-                    try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
-                    leaseToVMID.removeValue(forKey: leaseId)
-                }
+                try await end(leaseId)
                 await desktopController?.recordVMDevicesDetached(leaseId: leaseId)
                 return .completed(.object(["ok": .bool(true)]))
             } catch {
@@ -1986,7 +1983,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         case _ where guestJobsEnabled && GuestProtocol.jobKinds.contains(job.kind):
             do {
                 let leaseId = try SandboxedWorkspaceExecutor.leaseID(for: job, payloadLeaseID: nil)
-                guard let vmID = leaseToVMID[leaseId] else {
+                guard let lease = leases[leaseId], lease.state == .ready, let vmID = lease.vmID else {
                     return .failed("No VM is running for lease '\(leaseId)'")
                 }
                 return await GuestClient.run(job, over: try await vmManager.openGuestStream(id: vmID))
@@ -2004,13 +2001,73 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         }
     }
 
-    private func waitForGuest(_ id: UUID) async throws {
+    private func start(_ leaseId: String, profile: VMProfile, plan: VMDeviceLockdownPlan) async throws {
+        let lease = Lease()
+        leases[leaseId] = lease
+        func checkWanted() throws {
+            guard let current = leases[leaseId], current.token == lease.token, !current.cancelled else {
+                throw WorkerDaemonError.driverError("The lease ended while its VM was starting")
+            }
+        }
+        do {
+            let created = try await vmManager.createVM(profile: profile, leaseID: UUID(uuidString: leaseId))
+            leases[leaseId]?.vmID = created.id
+            try checkWanted()
+            _ = try await vmManager.startVM(namedOrID: created.id.uuidString)
+            try checkWanted()
+            if guestJobsEnabled { try await waitForGuest(created.id, checkWanted: checkWanted) }
+            await desktopController?.recordVMDevicesAttached(leaseId: leaseId, plan: plan)
+            try checkWanted()
+            leases[leaseId]?.state = .ready
+        } catch {
+            await desktopController?.recordVMDevicesDetached(leaseId: leaseId)
+            try? await remove(leaseId)
+            throw error
+        }
+    }
+
+    /// Ends a lease in any state. A start in progress is told to stop and removes its own VM.
+    private func end(_ leaseId: String) async throws {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while let lease = leases[leaseId] {
+            switch lease.state {
+            case .ready, .stuck:
+                try await remove(leaseId)
+            case .starting, .stopping:
+                leases[leaseId]?.cancelled = true
+                guard ContinuousClock.now < deadline else {
+                    throw WorkerDaemonError.driverError("The VM is still starting or stopping; try again")
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+        }
+    }
+
+    /// Destroys the lease's VM. If that fails the lease stays, unusable, so it can be tried again.
+    private func remove(_ leaseId: String) async throws {
+        guard let lease = leases[leaseId] else { return }
+        leases[leaseId]?.state = .stopping
+        do {
+            if let vmID = lease.vmID {
+                try await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+            }
+            leases.removeValue(forKey: leaseId)
+        } catch {
+            leases[leaseId]?.state = .stuck
+            throw error
+        }
+    }
+
+    private func waitForGuest(_ id: UUID, checkWanted: () throws -> Void) async throws {
         let deadline = ContinuousClock.now + guestStartTimeout
         while true {
             do {
-                try await GuestClient.ping(over: try await vmManager.openGuestStream(id: id), timeout: .seconds(5))
+                let left = ContinuousClock.now.duration(to: deadline)
+                guard left > .zero else { throw GuestChannelError.timedOut }
+                try await GuestClient.ping(over: try await vmManager.openGuestStream(id: id), timeout: min(.seconds(5), left))
                 return
             } catch {
+                try checkWanted()
                 guard ContinuousClock.now + .milliseconds(500) < deadline else { throw error }
                 try await Task.sleep(for: .milliseconds(500))
             }
@@ -2018,10 +2075,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     }
 
     func cleanupAllLeases() async {
-        let vmIDs = Array(leaseToVMID.values)
-        leaseToVMID.removeAll()
-        for vmID in vmIDs {
-            try? await vmManager.destroyVM(namedOrID: vmID.uuidString, force: true)
+        for leaseId in Array(leases.keys) {
+            try? await end(leaseId)
         }
         await desktopController?.clearAllAttachedVMDevices()
     }
