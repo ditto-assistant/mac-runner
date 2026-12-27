@@ -311,11 +311,12 @@ final class HostTrustRegressionTests: XCTestCase {
     func testOwnerOnlyWorkerRefusesEveryoneButItsOwner() {
         func refusal(
             node: String = "node-1",
+            kind: String = "exec",
             requester: MacComputeJobRequester?,
             owner: String? = "42",
             policy: WorkerAccessPolicy = .ownerOnly
         ) -> String? {
-            let job = MacComputeJobView(id: "j", leaseId: "l", nodeId: node, kind: "exec", requester: requester)
+            let job = MacComputeJobView(id: "j", leaseId: "l", nodeId: node, kind: kind, requester: requester)
             return WorkerDaemon.ownerOnlyRefusal(for: job, nodeId: "node-1", ownerUserId: owner, accessPolicy: policy)
         }
         let owner = MacComputeJobRequester(userId: "42", scope: "personal")
@@ -328,6 +329,17 @@ final class HostTrustRegressionTests: XCTestCase {
         XCTAssertNotNil(refusal(node: "node-2", requester: owner), "request moved from another node")
         XCTAssertNotNil(refusal(requester: owner, owner: nil), "backend too old to state the owner")
         XCTAssertNotNil(refusal(requester: MacComputeJobRequester(userId: "", scope: "personal"), owner: ""))
+
+        for teardown in ["stop_vm", "delete_vm"] {
+            XCTAssertNil(refusal(kind: teardown, requester: nil), "cleanup after a lease that lost its owner")
+            XCTAssertNotNil(refusal(node: "node-2", kind: teardown, requester: nil))
+            XCTAssertNotNil(refusal(kind: teardown, requester: nil, owner: nil))
+            XCTAssertNotNil(refusal(kind: teardown, requester: MacComputeJobRequester(userId: "43", scope: "personal")))
+            XCTAssertNotNil(refusal(kind: teardown, requester: MacComputeJobRequester(userId: "42", scope: "company")))
+        }
+        for kind in ["start_vm", "write_file", "read_file", "checkpoint", "STOP_VM", ""] {
+            XCTAssertNotNil(refusal(kind: kind, requester: nil), "\(kind) without an account")
+        }
     }
 
     func testNoNetworkPolicyIsLimitedToOwnerOnlySandboxWorkers() {

@@ -2160,7 +2160,13 @@ actor WorkerDaemon {
         guard job.nodeId == nodeId else {
             return "Refused: this job was issued for a different node"
         }
-        guard let ownerUserId, !ownerUserId.isEmpty, let requester = job.requester else {
+        guard let ownerUserId, !ownerUserId.isEmpty else {
+            return "Refused: the backend did not say which account owns this Mac"
+        }
+        // The backend withholds the account when a lease no longer belongs to the owner, but its
+        // files must still go.
+        if job.requester == nil, ["stop_vm", "delete_vm"].contains(job.kind) { return nil }
+        guard let requester = job.requester else {
             return "Refused: the job does not say which account requested it"
         }
         guard requester.scope == "personal" else {
@@ -2468,8 +2474,8 @@ actor WorkerDaemon {
     func collectLivePosture() -> HostSecurityPosture {
         let runsInVMs = jobIsolation == .virtualMachine
         let policy = VMNetworkPolicy(
-            mode: .egressTunnel,
-            egressTunnel: .defaultDittoRelay,
+            mode: usesRelay ? .egressTunnel : .none,
+            egressTunnel: usesRelay ? .defaultDittoRelay : nil,
             useUserspaceBridge: runsInVMs,
             egressPolicy: config.egressPolicy
         )
