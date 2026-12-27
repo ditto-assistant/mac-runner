@@ -681,6 +681,84 @@ final class WorkerDaemonTests: XCTestCase {
         }
     }
 
+    /// Starts an owner-only worker against a mock backend and a fake SN118, waits for its job,
+    /// stops it, and returns what SN118 saw and how long stopping took.
+    private func runListedWorker(sn118: FakeSN118Server, settle: TimeInterval) async throws -> TimeInterval {
+        let jobs = [makeJob(id: "listed-start", leaseId: "listed", nodeId: "node-listed-1", kind: "start_vm",
+                            payload: .object(["leaseId": .string("listed")]))]
+        let backend = try MockLoopbackBackendServer(
+            expectedToken: "ditto_owner_only_token",
+            assignedNodeId: "node-listed-1",
+            relayEndpoint: "",
+            relaySessionToken: "",
+            queuedJobs: jobs
+        )
+        defer { backend.stop() }
+        var config = ownerOnlyConfig(backendPort: backend.port, leases: "listed-\(UUID().uuidString)")
+        config.sn118Hotkey = "5CLUBKGj51rvKT4N2QbCQYsDjJtvp6ZMCapTo2Di6mgV3bVR"
+        config.sn118BaseURL = URL(string: "http://127.0.0.1:\(sn118.port)")!
+        let daemon = try WorkerDaemon(config: config, logger: { _ in })
+        let run = Task { try await daemon.run() }
+        let started = Date()
+        while backend.completedJobs.isEmpty, Date().timeIntervalSince(started) < 10 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(backend.completedJobs.first?.request.status, "completed")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 8, "SN118 must not delay jobs")
+        try await Task.sleep(nanoseconds: UInt64(settle * 1_000_000_000))
+        // The Ditto heartbeat runs every second whatever SN118 does.
+        XCTAssertGreaterThanOrEqual(backend.heartbeatRequests.count, settle >= 2 ? 3 : 1)
+        let stopping = Date()
+        await daemon.requestStop()
+        _ = try await run.value
+        XCTAssertEqual(backend.drainRequests.count, 1)
+        return Date().timeIntervalSince(stopping)
+    }
+
+    func testWorkerListsItselfOnSN118WithoutItsToken() async throws {
+        let sn118 = try FakeSN118Server(.normal(forgetsAfter: 1))
+        defer { sn118.stop() }
+        _ = try await runListedWorker(sn118: sn118, settle: 3.5)
+        let seen = sn118.requests
+        let actions = seen.map { $0.split(separator: " ")[1].split(separator: "/").last.map(String.init) ?? "" }
+        XCTAssertEqual(Array(actions.prefix(3)), ["challenge", "register", "heartbeat"])
+        XCTAssertEqual(actions.filter { $0 == "register" }.count, 2, "registers again after a 404")
+        XCTAssertEqual(actions.last, "heartbeat")
+        XCTAssertTrue(seen.last?.contains(#""draining":true"#) == true, "says goodbye when it stops")
+        for request in seen {
+            XCTAssertFalse(request.lowercased().contains("authorization:"))
+            XCTAssertFalse(request.contains("ditto_owner_only_token"))
+        }
+    }
+
+    func testHostileSN118CannotDisturbTheWorker() async throws {
+        let bait = try FakeSN118Server(.normal(forgetsAfter: nil))
+        defer { bait.stop() }
+        let endless = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        for (name, behavior) in [
+            ("redirect", .raw("HTTP/1.1 307 X\r\nLocation: http://127.0.0.1:\(bait.port)/x\r\nContent-Length: 0\r\n\r\n")),
+            ("server error", .raw("HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n")),
+            ("not JSON", .raw("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n<x>")),
+            ("bad challenge", .raw("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{\"challenge\":\"sign\"}")),
+            ("endless reply", .flood(endless)),
+            ("no reply", .stall)
+        ] as [(String, FakeSN118Server.Behavior)] {
+            let sn118 = try FakeSN118Server(behavior)
+            defer { sn118.stop() }
+            let stopTime = try await runListedWorker(sn118: sn118, settle: 0.3)
+            XCTAssertLessThan(stopTime, 5, name)
+            XCTAssertFalse(sn118.requests.isEmpty, name)
+            XCTAssertFalse(sn118.requests.contains { $0.contains("/register") }, "\(name): nothing was signed")
+        }
+        XCTAssertTrue(bait.requests.isEmpty, "a redirect was followed")
+
+        // It could not register, but an earlier run may have, so it still says goodbye.
+        let broken = try FakeSN118Server(.raw("HTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n"))
+        defer { broken.stop() }
+        _ = try await runListedWorker(sn118: broken, settle: 0.3)
+        XCTAssertTrue(broken.requests.last?.contains(#""draining":true"#) == true)
+    }
+
     private func ownerOnlyConfig(backendPort: UInt16, leases: String) -> WorkerDaemonConfig {
         WorkerDaemonConfig(
             backendURL: URL(string: "http://127.0.0.1:\(backendPort)")!,
@@ -2787,6 +2865,119 @@ while True:
 }
 
 // MARK: - Real Loopback HTTP/1.1 Mock Backend Server (`/api/v5/mac-compute/*`)
+
+/// A loopback SN118 that records whole requests and answers as told.
+private final class FakeSN118Server: @unchecked Sendable {
+    enum Behavior {
+        /// Accepts everything, but answers one heartbeat with 404 after `forgetsAfter` of them.
+        case normal(forgetsAfter: Int?)
+        case raw(String)
+        case flood(String)
+        case stall
+    }
+
+    let port: UInt16
+    private let behavior: Behavior
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var stopped = false
+    private var heartbeats = 0
+    private var _requests: [String] = []
+    private let queue = DispatchQueue(label: "test.fake-sn118", attributes: .concurrent)
+
+    var requests: [String] { lock.withLock { _requests } }
+
+    init(_ behavior: Behavior) throws {
+        self.behavior = behavior
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let ok = withUnsafeMutablePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, len) == 0 && Darwin.listen(fd, 16) == 0 && Darwin.getsockname(fd, $0, &len) == 0
+            }
+        }
+        guard ok else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+        listenFD = fd
+        port = UInt16(bigEndian: addr.sin_port)
+        queue.async { [weak self] in
+            while true {
+                let client = Darwin.accept(fd, nil, nil)
+                guard let self, !self.lock.withLock({ self.stopped }) else {
+                    if client >= 0 { Darwin.close(client) }
+                    return
+                }
+                guard client >= 0 else { continue }
+                var noSig: Int32 = 1
+                _ = Darwin.setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+                self.queue.async { self.answer(client) }
+            }
+        }
+    }
+
+    func stop() {
+        guard lock.withLock({ () -> Bool in defer { stopped = true }; return !stopped }) else { return }
+        _ = Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+
+    private func answer(_ fd: Int32) {
+        defer { Darwin.close(fd) }
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            guard n > 0 else { return }
+            data.append(chunk, count: n)
+            let text = String(decoding: data, as: UTF8.self)
+            guard let end = text.range(of: "\r\n\r\n") else { continue }
+            let length = text[..<end.lowerBound].lowercased().components(separatedBy: "content-length: ").dropFirst().first
+                .flatMap { Int($0.prefix { $0.isNumber }) } ?? 0
+            if text[end.upperBound...].utf8.count >= length { break }
+        }
+        let request = String(decoding: data, as: UTF8.self)
+        lock.withLock { _requests.append(request) }
+
+        switch behavior {
+        case .normal(let forgetsAfter):
+            var status = 200
+            if request.contains("/heartbeat ") {
+                let count = lock.withLock { () -> Int in heartbeats += 1; return heartbeats }
+                if let forgetsAfter, count == forgetsAfter + 1 { status = 404 }
+            }
+            let body = #"{"challenge":"\#(String(repeating: "0a", count: 32))"}"#
+            send(fd, "HTTP/1.1 \(status) X\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
+        case .raw(let reply):
+            send(fd, reply)
+        case .flood(let head):
+            guard send(fd, head) else { return }
+            let block = String(repeating: "x", count: 65536)
+            while !lock.withLock({ stopped }), send(fd, block) {}
+        case .stall:
+            // Returns when the client hangs up.
+            _ = Darwin.read(fd, &chunk, chunk.count)
+        }
+    }
+
+    @discardableResult
+    private func send(_ fd: Int32, _ text: String) -> Bool {
+        let bytes = Array(text.utf8)
+        var written = 0
+        while written < bytes.count {
+            let n = bytes.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!.advanced(by: written), bytes.count - written) }
+            guard n > 0 else { return false }
+            written += n
+        }
+        return true
+    }
+}
 
 private final class MockLoopbackBackendServer: @unchecked Sendable {
     struct CompletedJobRecord: Sendable {
