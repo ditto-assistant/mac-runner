@@ -484,7 +484,6 @@ actor SidecarServer {
             HostSecurityVerifier.collectPosture(
                 attestationService: attestationService,
                 enforceDenyAttach: false,
-                vmLockdownCompliant: true,
                 expectedTeamID: expectedTeamID
             )
         },

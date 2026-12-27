@@ -2744,6 +2744,7 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
         let request: MacComputeCompleteJobRequest
     }
 
+    static let ownerUserId = "4242"
     let port: UInt16
     let issuedChallenge = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
@@ -2916,7 +2917,8 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                         status: "registered",
                         accessPolicy: enrollAccessPolicyOverride ?? enrollReq.accessPolicy,
                         egressPolicy: enrollReq.egressPolicy,
-                        tier2Eligible: true
+                        tier2Eligible: true,
+                        ownerUserId: Self.ownerUserId
                     )
                 )
                 if let data = try? encoder.encode(resp) {
@@ -2990,7 +2992,12 @@ private final class MockLoopbackBackendServer: @unchecked Sendable {
                 writeHTTPResponse(fd, status: errorStatus, json: #"{"error":"rate limited"}"#)
                 return
             }
-            let resp = MacComputePollResponse(job: pollAction.1)
+            // Like the real backend, state who each job is for unless a test already did.
+            var job = pollAction.1
+            if job != nil, job?.requester == nil {
+                job?.requester = MacComputeJobRequester(userId: Self.ownerUserId, scope: "personal")
+            }
+            let resp = MacComputePollResponse(job: job)
             if let data = try? encoder.encode(resp) {
                 writeHTTPResponse(fd, status: 200, body: data)
             }

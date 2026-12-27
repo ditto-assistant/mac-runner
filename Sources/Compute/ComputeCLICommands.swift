@@ -677,17 +677,19 @@ struct WorkerCommand: Equatable {
     var vmBaseImagePath: String?
     var vmHardwareModelPath: String?
     var vmAuxStoragePath: String?
+    var attestationDirectory: String?
 
     static let usage = """
     Usage: DITTO_API_TOKEN=<bearer> mac-runner worker --backend-url <https://... | http://127.0.0.1:...>
                                                       --accept-compute-risks
                                                       [--access-policy owner_only|public_pool]
-                                                      [--egress-policy ditto_relay]
+                                                      [--egress-policy ditto_relay|none]
                                                       [--driver virtualization|sandboxed-workspace]
                                                       [--enable-desktop] [--desktop-tunnel-port <0-65535>]
                                                       [--vm-base-image <path>] [--vm-hardware-model <path>] [--vm-aux-storage <path>]
                                                       [--sandbox] [--sandbox-profile <path>]
                                                       [--lease-root <path>] [--egress-relay <host:port>]
+                                                      [--attestation-dir <path>]
                                                       [--relay-ca-cert <path>]
                                                       [--poll-interval-ms <N>] [--heartbeat-interval-sec <N>]
                                                       [--max-slots <1|2>] [--ready-file <path>]
@@ -722,6 +724,7 @@ struct WorkerCommand: Equatable {
         var vmBaseImagePath: String?
         var vmHardwareModelPath: String?
         var vmAuxStoragePath: String?
+        var attestationDirectory: String?
 
         var i = 0
         while i < args.count {
@@ -743,11 +746,11 @@ struct WorkerCommand: Equatable {
                 i += 2
             case "--egress-policy":
                 guard i + 1 < args.count else {
-                    return .failure(.message("--egress-policy requires a value (ditto_relay)"))
+                    return .failure(.message("--egress-policy requires a value (ditto_relay or none)"))
                 }
                 let rawPolicy = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard let parsed = EgressPolicy(rawValue: rawPolicy) else {
-                    return .failure(.message("--egress-policy must be 'ditto_relay' (invalid value '\(args[i + 1])')"))
+                    return .failure(.message("--egress-policy must be 'ditto_relay' or 'none' (invalid value '\(args[i + 1])')"))
                 }
                 do {
                     try parsed.validateForCurrentRuntime()
@@ -777,6 +780,12 @@ struct WorkerCommand: Equatable {
                     return .failure(.message("--lease-root requires a directory path"))
                 }
                 leaseRoot = args[i + 1]
+                i += 2
+            case "--attestation-dir":
+                guard i + 1 < args.count, args[i + 1].hasPrefix("/") else {
+                    return .failure(.message("--attestation-dir requires an absolute directory path"))
+                }
+                attestationDirectory = args[i + 1]
                 i += 2
             case "--egress-relay":
                 guard i + 1 < args.count else {
@@ -891,6 +900,19 @@ struct WorkerCommand: Equatable {
         if accessPolicy == .publicPool, driver != .virtualization {
             return .failure(.message(WorkerDaemon.publicPoolDriverMessage))
         }
+        if egressPolicy == .noNetwork,
+           accessPolicy != .ownerOnly || driver != .sandboxedWorkspace || enableDesktop {
+            return .failure(.message(WorkerDaemon.noNetworkPolicyMessage))
+        }
+        if let attestationDirectory {
+            // Jobs can read their own lease directory, so the identity key must stay outside it.
+            let root = URL(fileURLWithPath: leaseRoot, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path
+            let keyDir = URL(fileURLWithPath: attestationDirectory, isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath().path
+            guard keyDir != root, !keyDir.hasPrefix(root + "/"), !root.hasPrefix(keyDir + "/") else {
+                return .failure(.message("--attestation-dir must be separate from --lease-root"))
+            }
+        }
         if accessPolicy == .publicPool, sandboxProfilePath != nil {
             return .failure(.message("--sandbox-profile is not supported with --access-policy public_pool"))
         }
@@ -926,7 +948,8 @@ struct WorkerCommand: Equatable {
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,
             vmHardwareModelPath: vmHardwareModelPath,
-            vmAuxStoragePath: vmAuxStoragePath
+            vmAuxStoragePath: vmAuxStoragePath,
+            attestationDirectory: attestationDirectory
         ))
     }
 
@@ -948,6 +971,7 @@ struct WorkerCommand: Equatable {
             selfTestRelay: selfTestRelay,
             readyFilePath: readyFilePath,
             relayTLSCACertPath: relayTLSCACertPath,
+            attestationStorageDirectory: attestationDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) },
             enableDesktop: enableDesktop,
             desktopTunnelPort: desktopTunnelPort,
             vmBaseImagePath: vmBaseImagePath,

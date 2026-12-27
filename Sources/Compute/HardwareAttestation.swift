@@ -395,7 +395,9 @@ final class HardwareAttestationService: @unchecked Sendable {
         let capDigest = try capabilities.canonicalDigest()
         let benchDigest = try benchmark?.canonicalDigest()
 
-        let effectiveTier = securityTier ?? hostSecurityPosture?.highestEligibleTier ?? .tier1Standard
+        // A caller can ask for a lower label, never one above what this host satisfies.
+        let earnedTier = hostSecurityPosture?.highestEligibleTier ?? .tier1Standard
+        let effectiveTier = min(securityTier ?? earnedTier, earnedTier)
         let tier2Eligible = hostSecurityPosture?.tier2Eligible ?? false
         let binarySHA256 = hostSecurityPosture?.codeSignature.binarySHA256
         let blockingReasons: [String]

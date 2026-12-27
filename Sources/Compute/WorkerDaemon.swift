@@ -289,6 +289,8 @@ struct MacComputeNodeView: Codable, Sendable, Equatable {
     var accessPolicy: String?
     var egressPolicy: String?
     var tier2Eligible: Bool?
+    /// Account that enrolled this node, as the backend knows it.
+    var ownerUserId: String?
 }
 
 struct MacComputeEnrollResponse: Codable, Sendable, Equatable {
@@ -399,6 +401,13 @@ enum WorkerJSONValue: Codable, Sendable, Equatable {
     }
 }
 
+/// The signed-in account a job runs for, stated by the backend on every job.
+struct MacComputeJobRequester: Codable, Sendable, Equatable {
+    var userId: String
+    /// `personal`, or `company` for a VM a whole company account can use.
+    var scope: String
+}
+
 struct MacComputeJobView: Codable, Sendable, Equatable {
     var id: String
     var leaseId: String
@@ -406,6 +415,7 @@ struct MacComputeJobView: Codable, Sendable, Equatable {
     var kind: String
     var state: String?
     var payload: WorkerJSONValue?
+    var requester: MacComputeJobRequester?
 }
 
 struct MacComputePollResponse: Codable, Sendable, Equatable {
@@ -2004,6 +2014,7 @@ actor WorkerDaemon {
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
+    private var ownerUserId: String?
     private var bridge: UserspaceNetworkBridge?
     private var relayClient: DittoEgressRelayClient?
     private var relayExpiresAt: Date?
@@ -2049,6 +2060,11 @@ actor WorkerDaemon {
 
         guard config.accessPolicy != .publicPool || config.driver == .virtualization else {
             throw WorkerDaemonError.driverError(Self.publicPoolDriverMessage)
+        }
+
+        guard config.egressPolicy != .noNetwork
+            || (config.accessPolicy == .ownerOnly && config.driver == .sandboxedWorkspace && !config.enableDesktop) else {
+            throw WorkerDaemonError.driverError(Self.noNetworkPolicyMessage)
         }
 
         self.config = config
@@ -2127,6 +2143,34 @@ actor WorkerDaemon {
     static let publicPoolDriverMessage =
         "--access-policy public_pool requires --driver virtualization (sandboxed-workspace has no VM isolation between tenants)"
 
+    static let noNetworkPolicyMessage =
+        "--egress-policy none requires --access-policy owner_only and --driver sandboxed-workspace, without --enable-desktop"
+
+    /// Why an `owner_only` worker must refuse `job`, or `nil` when it may run.
+    /// The backend already enforces this. A sandboxed job is not isolated from this Mac's owner,
+    /// so the worker checks again and refuses anything the backend did not state.
+    static func ownerOnlyRefusal(
+        for job: MacComputeJobView,
+        nodeId: String,
+        ownerUserId: String?,
+        accessPolicy: WorkerAccessPolicy
+    ) -> String? {
+        guard accessPolicy == .ownerOnly else { return nil }
+        guard job.nodeId == nodeId else {
+            return "Refused: this job was issued for a different node"
+        }
+        guard let ownerUserId, !ownerUserId.isEmpty, let requester = job.requester else {
+            return "Refused: the job does not say which account requested it"
+        }
+        guard requester.scope == "personal" else {
+            return "Refused: this Mac does not run jobs for shared company accounts"
+        }
+        guard requester.userId == ownerUserId else {
+            return "Refused: this Mac only runs jobs for the account that owns it"
+        }
+        return nil
+    }
+
     /// The node identity key lives beside the lease root, never inside it.
     static func defaultAttestationDirectory(leaseRoot: String) -> URL {
         let root = URL(fileURLWithPath: leaseRoot, isDirectory: true).standardizedFileURL
@@ -2195,6 +2239,7 @@ actor WorkerDaemon {
             throw WorkerDaemonError.decodingError(path: "/api/v5/mac-compute/enroll", detail: "Empty node.id")
         }
         self.nodeId = enrolledNodeId
+        self.ownerUserId = enrollResp.node.ownerUserId
         logger("[mac-runner worker] enrolled nodeId=\(enrolledNodeId) accessPolicy=\(enrollResp.node.accessPolicy ?? config.accessPolicy.rawValue)")
 
         // If backend starts newly enrolled nodes in `registered` status, send an immediate
@@ -2204,8 +2249,11 @@ actor WorkerDaemon {
         }
 
         // 4. Bootstrap authenticated Ditto Egress Relay session + verify ping() (fail-closed!).
+        // With `egress_policy == none` jobs have no network, so there is nothing to relay.
         do {
-            try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
+            if usesRelay {
+                try await establishAuthenticatedRelaySession(nodeId: enrolledNodeId)
+            }
         } catch {
             // Clean up any partial state and fail closed.
             await teardownTransport()
@@ -2228,6 +2276,12 @@ actor WorkerDaemon {
             }
             throw WorkerDaemonError.driverError(
                 "Backend enrollment assigned access_policy='\(effectiveAccessPolicy)' but worker configured '\(config.accessPolicy.rawValue)'; refusing to proceed"
+            )
+        }
+        if effectiveEgressPolicy != config.egressPolicy.rawValue {
+            await teardownTransport()
+            throw WorkerDaemonError.driverError(
+                "Backend enrollment assigned egress_policy='\(effectiveEgressPolicy)' but worker configured '\(config.egressPolicy.rawValue)'; refusing to proceed"
             )
         }
         if (config.enableDesktop || desktopController != nil) &&
@@ -2308,13 +2362,24 @@ actor WorkerDaemon {
         while !stopRequested && !Task.isCancelled {
             await performMaintenanceTick(nodeId: enrolledNodeId)
 
-            // Poll next queued job only while relay is connected (fail-closed).
+            // Poll only while the relay is connected, unless jobs have no network (fail-closed).
             var nextSleepNs = pollNs
-            if bridge?.isRelayConfiguredAndConnected == true {
+            if !usesRelay || bridge?.isRelayConfiguredAndConnected == true {
                 do {
                     if let job = try await backend.pollJob(nodeId: enrolledNodeId) {
                         pollRateLimitStreak = 0
-                        let outcome = await executor.execute(job: job)
+                        let outcome: WorkerJobOutcome
+                        if let refusal = Self.ownerOnlyRefusal(
+                            for: job,
+                            nodeId: enrolledNodeId,
+                            ownerUserId: ownerUserId,
+                            accessPolicy: config.accessPolicy
+                        ) {
+                            logger("[mac-runner worker] \(refusal) (job \(job.id))")
+                            outcome = .failed(refusal)
+                        } else {
+                            outcome = await executor.execute(job: job)
+                        }
                         let completeReq = MacComputeCompleteJobRequest(
                             status: outcome.status,
                             error: outcome.error,
@@ -2390,9 +2455,25 @@ actor WorkerDaemon {
 
     // MARK: - Attestation & Posture
 
+    /// Where this worker's jobs run. The virtualization driver refuses every job without a base
+    /// image, so it claims a virtual machine only when it can boot one.
+    var jobIsolation: JobIsolation {
+        switch config.driver {
+        case .sandboxedWorkspace:
+            return .osSandbox
+        case .virtualization:
+            guard let image = config.vmBaseImagePath else { return .noJobs }
+            var isDirectory: ObjCBool = false
+            let exists = FileManager.default.fileExists(atPath: image, isDirectory: &isDirectory)
+            return exists && !isDirectory.boolValue ? .virtualMachine : .noJobs
+        }
+    }
+
+    private var usesRelay: Bool { config.egressPolicy != .noNetwork }
+
     /// Claims VM lockdown and userspace networking only when jobs really run inside VMs.
     func collectLivePosture() -> HostSecurityPosture {
-        let runsInVMs = config.driver == .virtualization
+        let runsInVMs = jobIsolation == .virtualMachine
         let policy = VMNetworkPolicy(
             mode: .egressTunnel,
             egressTunnel: .defaultDittoRelay,
@@ -2402,7 +2483,7 @@ actor WorkerDaemon {
         return HostSecurityVerifier.collectPosture(
             attestationService: attestationService,
             enforceDenyAttach: false,
-            vmLockdownCompliant: runsInVMs,
+            jobIsolation: jobIsolation,
             networkPolicy: policy
         )
     }
@@ -2438,7 +2519,7 @@ actor WorkerDaemon {
     }
 
     private func performRelayRenewalIfNeeded(nodeId: String) async {
-        guard !isRenewingRelay, !stopRequested, !Task.isCancelled, shouldRenewRelaySession() else {
+        guard usesRelay, !isRenewingRelay, !stopRequested, !Task.isCancelled, shouldRenewRelaySession() else {
             return
         }
         isRenewingRelay = true

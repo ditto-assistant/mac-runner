@@ -511,7 +511,8 @@ actor LeaseManager {
                     attestationService: attestationService,
                     antiTamper: antiTamper,
                     enforceDenyAttach: false,
-                    vmLockdownCompliant: request.vmProfile.securityPolicy.isTier2LockdownCompliant,
+                    jobIsolation: .virtualMachine,
+                    vmPolicyLockedDown: request.vmProfile.securityPolicy.isTier2LockdownCompliant,
                     expectedTeamID: expectedTeamID
                 )
                 if !posture.satisfies(securityTier, expectedTeamID: expectedTeamID) {
@@ -1084,7 +1085,6 @@ actor LeaseManager {
             attestationService: attestationService,
             antiTamper: antiTamper,
             enforceDenyAttach: false,
-            vmLockdownCompliant: true,
             expectedTeamID: expectedTeamID
         )
 
@@ -1147,8 +1147,7 @@ final class ComputeNode: Sendable {
             : nil
         let posture = HostSecurityVerifier.collectPosture(
             attestationService: attestationService,
-            enforceDenyAttach: false,
-            vmLockdownCompliant: true
+            enforceDenyAttach: false
         )
         let attestation = try attestationService.attest(
             capabilities: capabilities,

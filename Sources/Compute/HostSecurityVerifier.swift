@@ -513,6 +513,8 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
     var secureEnclaveAvailable: Bool
     var secureEnclaveKeyBacked: Bool
     var vmLockdownCompliant: Bool
+    /// Where this process runs jobs.
+    var jobIsolation: JobIsolation
     /// True only when `VZFileHandleNetworkDeviceAttachment` userspace isolation is enforced
     /// and host `vmnet` NAT (`VZNATNetworkDeviceAttachment`) is disabled.
     var userspaceNetworkIsolated: Bool
@@ -550,6 +552,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool,
+        jobIsolation: JobIsolation = .noJobs,
         userspaceNetworkIsolated: Bool = false,
         egressRelayEnforced: Bool = false,
         egressPolicy: EgressPolicy = .dittoRelay,
@@ -575,6 +578,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         self.secureEnclaveAvailable = secureEnclaveAvailable
         self.secureEnclaveKeyBacked = secureEnclaveKeyBacked
         self.vmLockdownCompliant = vmLockdownCompliant
+        self.jobIsolation = jobIsolation
         self.userspaceNetworkIsolated = userspaceNetworkIsolated
         self.egressRelayEnforced = egressRelayEnforced
         self.egressPolicy = egressPolicy
@@ -603,6 +607,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable = try c.decode(Bool.self, forKey: .secureEnclaveAvailable)
         secureEnclaveKeyBacked = try c.decode(Bool.self, forKey: .secureEnclaveKeyBacked)
         vmLockdownCompliant = try c.decode(Bool.self, forKey: .vmLockdownCompliant)
+        jobIsolation = try c.decodeIfPresent(JobIsolation.self, forKey: .jobIsolation) ?? .noJobs
         userspaceNetworkIsolated = try c.decodeIfPresent(Bool.self, forKey: .userspaceNetworkIsolated) ?? false
         egressRelayEnforced = try c.decodeIfPresent(Bool.self, forKey: .egressRelayEnforced) ?? false
         egressPolicy = try c.decodeIfPresent(EgressPolicy.self, forKey: .egressPolicy) ?? .dittoRelay
@@ -788,6 +793,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
         secureEnclaveAvailable: Bool,
         secureEnclaveKeyBacked: Bool,
         vmLockdownCompliant: Bool = true,
+        jobIsolation: JobIsolation = .noJobs,
         userspaceNetworkIsolated: Bool = false,
         egressRelayEnforced: Bool = false,
         egressPolicy: EgressPolicy = .dittoRelay,
@@ -844,6 +850,7 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
             secureEnclaveAvailable: secureEnclaveAvailable,
             secureEnclaveKeyBacked: secureEnclaveKeyBacked,
             vmLockdownCompliant: vmLockdownCompliant,
+            jobIsolation: jobIsolation,
             userspaceNetworkIsolated: userspaceNetworkIsolated,
             egressRelayEnforced: egressRelayEnforced,
             egressPolicy: egressPolicy,
@@ -860,16 +867,29 @@ struct HostSecurityPosture: Codable, Sendable, Equatable {
     }
 }
 
+/// Where this process runs jobs. Signed into every attestation so nobody has to infer it.
+enum JobIsolation: String, Codable, Sendable, Equatable, CaseIterable {
+    /// Each job runs in its own virtual machine, separate from the operator's account.
+    case virtualMachine = "virtual-machine"
+    /// Jobs run under the worker's own login inside a Seatbelt profile. The operator can read
+    /// and change them.
+    case osSandbox = "os-sandbox"
+    /// This process runs no jobs.
+    case noJobs = "none"
+}
+
 /// Inspects live Apple Silicon & macOS host integrity primitives without security theater.
 enum HostSecurityVerifier {
     private typealias CSRGetActiveConfigFn = @convention(c) (UnsafeMutablePointer<UInt32>) -> Int32
 
     /// Runs a full live host security check on the current Mac.
+    /// VM lockdown is claimed only when the caller says jobs run in virtual machines.
     static func collectPosture(
         attestationService: HardwareAttestationService? = nil,
         antiTamper: any AntiTamperChecking = AntiTamperGuard(),
         enforceDenyAttach: Bool = false,
-        vmLockdownCompliant: Bool = true,
+        jobIsolation: JobIsolation = .noJobs,
+        vmPolicyLockedDown: Bool = true,
         networkPolicy: VMNetworkPolicy? = nil,
         expectedTeamID: String? = nil,
         mdmAttestationCertPath: String? = nil,
@@ -930,7 +950,9 @@ enum HostSecurityVerifier {
             mdm: mdm,
             secureEnclaveAvailable: seAvailable,
             secureEnclaveKeyBacked: seKeyBacked,
-            vmLockdownCompliant: vmLockdownCompliant && effectiveNetPolicy.attachmentKind != .hostNAT,
+            vmLockdownCompliant: jobIsolation == .virtualMachine && vmPolicyLockedDown
+                && effectiveNetPolicy.attachmentKind != .hostNAT,
+            jobIsolation: jobIsolation,
             userspaceNetworkIsolated: userspaceNetIsolated,
             egressRelayEnforced: relayEnforced,
             egressPolicy: effectiveNetPolicy.egressPolicy,

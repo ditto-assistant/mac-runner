@@ -442,6 +442,9 @@ actor VirtualizationFrameworkVMDriver: MacOSVMDriver {
             )
         case .userspaceFileHandle:
             try profile.securityPolicy.networkPolicy.egressPolicy.validateForCurrentRuntime()
+            guard profile.securityPolicy.networkPolicy.egressPolicy == .dittoRelay else {
+                throw MacOSVMError.networkIsolationFailed("egress_policy 'none' cannot attach a network device")
+            }
             guard let tunnel = profile.securityPolicy.networkPolicy.egressTunnel else {
                 throw MacOSVMError.networkIsolationFailed(
                     "egress-tunnel mode requires a configured Ditto Egress Relay (fail-closed; no host NAT fallback)"
