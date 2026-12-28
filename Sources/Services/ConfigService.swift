@@ -156,7 +156,7 @@ class RunnerDirectory {
     /// Delete a runner's workspace directory.
     ///
     /// Workspaces owned by a dedicated service user are not writable by the invoking
-    /// user, so those are removed via the same passwordless sudo entry used to create them.
+    /// user, so those are removed as that service user.
     static func remove(for runnerId: UUID, isolation: IsolationMode = .none) throws {
         let directory = directoryURL(for: runnerId, isolation: isolation)
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
@@ -183,19 +183,7 @@ class RunnerDirectory {
         let remove = Process()
         remove.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
         remove.environment = ProcessExecutor.minimalSystemEnvironment
-        let owner = (try? FileManager.default.attributesOfItem(atPath: path))?[.ownerAccountName] as? String
-        if let owner, owner != "root", owner != NSUserName(), UserIsolationService.isValidUsername(owner) {
-            // Service-user workspaces are deleted by their owner through the
-            // passwordless `sudo -u` shell entry; sudoers doesn't allow root rm.
-            let escapedPath = path.replacingOccurrences(of: "'", with: "'\\''")
-            remove.arguments = UserIsolationService.sudoShellArguments(
-                username: owner,
-                shell: "/bin/bash",
-                command: "/bin/rm -rf '\(escapedPath)'"
-            )
-        } else {
-            remove.arguments = ["-n", "/bin/rm", "-rf", path]
-        }
+        remove.arguments = try removalArguments(for: path)
         remove.standardOutput = FileHandle.nullDevice
         remove.standardError = FileHandle.nullDevice
         try remove.run()
@@ -204,6 +192,20 @@ class RunnerDirectory {
         guard remove.terminationStatus == 0 else {
             throw RunnerDirectoryError.sudoRemovalFailed(path)
         }
+    }
+
+    /// Removes a workspace with the rights of the service user whose home holds it, never as root:
+    /// CI jobs can replace any part of the path below that home with a link to somebody else's files.
+    static func removalArguments(for path: String) throws -> [String] {
+        let components = URL(fileURLWithPath: path).pathComponents
+        guard components.count > 4, components[1] == "Users", components[3] == ".mac-runner",
+              components[2] != NSUserName(), UserIsolationService.isValidUsername(components[2]) else {
+            throw RunnerDirectoryError.refusedUnsafeRemoval(path)
+        }
+        let quoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return UserIsolationService.sudoShellArguments(
+            username: components[2], shell: "/bin/bash", command: "/bin/rm -rf \(quoted)"
+        )
     }
 
     /// Create a directory as the service user, so it owns the result and root never touches

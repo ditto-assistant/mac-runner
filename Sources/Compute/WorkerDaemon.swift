@@ -448,6 +448,78 @@ struct MacComputeDrainResponse: Codable, Sendable, Equatable {
 
 // MARK: - Backend HTTP Client
 
+/// Keeps requests, which carry job output and attestation reports, on the connection they were meant for.
+private final class BackendConnectionPolicy: NSObject, URLSessionTaskDelegate, Sendable {
+    private let trustAnchors: [SecCertificate]?
+
+    init(trustAnchors: [SecCertificate]?) { self.trustAnchors = trustAnchors }
+
+    /// Refuses every redirect. A 307 or 308 would repeat the whole request body to another server.
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let trustAnchors, let trust = challenge.protectionSpace.serverTrust else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        guard SystemTrust.evaluate(trust, onlyTrusting: trustAnchors) else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+}
+
+/// Certificate trust that the owner of the Mac cannot extend.
+enum SystemTrust {
+    /// The root certificates that ship with macOS, without any added in Keychain Access or by a profile.
+    static func rootCertificates() throws -> [SecCertificate] {
+        var anchors: CFArray?
+        // The system domain is read-only. The admin and user domains are the ones an owner can change.
+        let status = SecTrustSettingsCopyCertificates(.system, &anchors)
+        let roots = (anchors as? [SecCertificate] ?? []).filter { !isRestricted($0) }
+        guard status == errSecSuccess, !roots.isEmpty else {
+            throw EgressRelayError.protocolError("The macOS root certificates are unavailable (OSStatus \(status))")
+        }
+        return roots
+    }
+
+    /// Whether macOS ships settings that distrust this root or limit it. Naming a certificate as an
+    /// anchor skips those settings, so only roots without any are used.
+    private static func isRestricted(_ certificate: SecCertificate) -> Bool {
+        var settings: CFArray?
+        let status = SecTrustSettingsCopyTrustSettings(certificate, .system, &settings)
+        return !(status == errSecItemNotFound || (status == errSecSuccess && permitsEverything(settings as? [[String: Any]])))
+    }
+
+    /// An empty list means "always trust as a root"; so does an entry that names no other condition.
+    static func permitsEverything(_ settings: [[String: Any]]?) -> Bool {
+        guard let settings else { return false }
+        return settings.isEmpty || settings.allSatisfy { entry in
+            let result = (entry[kSecTrustSettingsResult] as? NSNumber)?.uint32Value ?? SecTrustSettingsResult.trustRoot.rawValue
+            return result == SecTrustSettingsResult.trustRoot.rawValue && Set(entry.keys).subtracting([kSecTrustSettingsResult]).isEmpty
+        }
+    }
+
+    static func evaluate(_ trust: SecTrust, onlyTrusting anchors: [SecCertificate]) -> Bool {
+        SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess &&
+            SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess &&
+            SecTrustEvaluateWithError(trust, nil)
+    }
+}
+
 /// Authenticated HTTP client for Ditto `/api/v5/mac-compute/*` control-plane endpoints.
 /// Uses an ephemeral `URLSession` (zero disk caches/cookies) and never logs bearer tokens.
 final class MacComputeBackendClient: @unchecked Sendable {
@@ -462,7 +534,8 @@ final class MacComputeBackendClient: @unchecked Sendable {
         apiToken: String,
         requestTimeoutSeconds: TimeInterval = 30,
         completeMaxRetries: Int = 5,
-        completeRetryBaseDelayNs: UInt64 = 250_000_000
+        completeRetryBaseDelayNs: UInt64 = 250_000_000,
+        trustAnchors: [SecCertificate]? = nil
     ) {
         self.baseURL = baseURL
         self.apiToken = apiToken
@@ -475,7 +548,12 @@ final class MacComputeBackendClient: @unchecked Sendable {
         sessionConfig.httpShouldSetCookies = false
         sessionConfig.urlCache = nil
         sessionConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        self.session = URLSession(configuration: sessionConfig)
+        sessionConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+        self.session = URLSession(
+            configuration: sessionConfig,
+            delegate: BackendConnectionPolicy(trustAnchors: trustAnchors),
+            delegateQueue: nil
+        )
     }
 
     static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
@@ -515,7 +593,7 @@ final class MacComputeBackendClient: @unchecked Sendable {
 
     func createEgressSession(nodeId: String) async throws -> MacComputeEgressSessionResponse {
         struct EmptyBody: Encodable {}
-        let encodedID = Self.escapePathSegment(nodeId)
+        let encodedID = try Self.escapePathSegment(nodeId)
         return try await postJSON(
             path: "/api/v5/mac-compute/nodes/\(encodedID)/egress-session",
             body: EmptyBody(),
@@ -529,7 +607,7 @@ final class MacComputeBackendClient: @unchecked Sendable {
 
     func pollJob(nodeId: String) async throws -> MacComputeJobView? {
         struct EmptyBody: Encodable {}
-        let encodedID = Self.escapePathSegment(nodeId)
+        let encodedID = try Self.escapePathSegment(nodeId)
         let response = try await postJSON(
             path: "/api/v5/mac-compute/nodes/\(encodedID)/jobs/poll",
             body: EmptyBody(),
@@ -543,8 +621,8 @@ final class MacComputeBackendClient: @unchecked Sendable {
         jobId: String,
         request: MacComputeCompleteJobRequest
     ) async throws {
-        let encodedNode = Self.escapePathSegment(nodeId)
-        let encodedJob = Self.escapePathSegment(jobId)
+        let encodedNode = try Self.escapePathSegment(nodeId)
+        let encodedJob = try Self.escapePathSegment(jobId)
         let path = "/api/v5/mac-compute/nodes/\(encodedNode)/jobs/\(encodedJob)/complete"
 
         var attempt = 0
@@ -575,7 +653,7 @@ final class MacComputeBackendClient: @unchecked Sendable {
     }
 
     func drain(nodeId: String, reason: String) async throws -> MacComputeDrainResponse? {
-        let encodedNode = Self.escapePathSegment(nodeId)
+        let encodedNode = try Self.escapePathSegment(nodeId)
         let data = try await postRaw(
             path: "/api/v5/mac-compute/nodes/\(encodedNode)/drain",
             body: MacComputeDrainRequest(reason: reason)
@@ -586,8 +664,11 @@ final class MacComputeBackendClient: @unchecked Sendable {
 
     // MARK: - Internal Request Plumbing
 
-    private static func escapePathSegment(_ value: String) -> String {
-        value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? value
+    static func escapePathSegment(_ value: String) throws -> String {
+        guard !["", ".", ".."].contains(value) else {
+            throw WorkerDaemonError.decodingError(path: "/api/v5/mac-compute", detail: "Invalid identifier '\(value)'")
+        }
+        return value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? value
     }
 
     private func endpointURL(for path: String) throws -> URL {
@@ -1885,6 +1966,7 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
     private var leases: [String: Lease] = [:]
     /// Set by `cleanupAllLeases`, which ends this executor's work for good.
     private var isStopping = false
+    private let relaySession: WorkerRelaySession?
 
     init(
         maxSlots: Int = 2,
@@ -1896,7 +1978,8 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         enableInteractiveDesktop: Bool = false,
         desktopController: OwnerDesktopController? = nil,
         guestJobsEnabled: Bool = false,
-        guestStartTimeout: Duration = .seconds(100)
+        guestStartTimeout: Duration = .seconds(100),
+        relaySession: WorkerRelaySession? = nil
     ) throws {
         if accessPolicy == .publicPool && (enableInteractiveDesktop || desktopController != nil) {
             throw OwnerDesktopError.forbiddenInPublicPool(
@@ -1906,7 +1989,15 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
         guard accessPolicy != .publicPool || !guestJobsEnabled else {
             throw MacOSVMError.securityPolicyViolation("Jobs through the host-guest channel are owner_only")
         }
-        self.vmManager = vmManager ?? MacOSVMManager(maxConcurrentVMs: maxSlots)
+        if let vmManager {
+            self.vmManager = vmManager
+        } else if let relaySession {
+            let driver = VirtualizationFrameworkVMDriver(relayFactory: { _ in try relaySession.openTransport() })
+            self.vmManager = MacOSVMManager(driver: driver, maxConcurrentVMs: maxSlots)
+        } else {
+            self.vmManager = MacOSVMManager(maxConcurrentVMs: maxSlots)
+        }
+        self.relaySession = relaySession
         self.baseImagePath = baseImagePath
         self.hardwareModelPath = hardwareModelPath
         self.auxiliaryStoragePath = auxiliaryStoragePath
@@ -1919,6 +2010,16 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
 
     var activeLeaseCount: Int {
         leases.count
+    }
+
+    /// Far above any Mac, and low enough that converting GiB to bytes cannot overflow.
+    private static let maxRequestedSize = 4096
+
+    /// VM names hold 64 characters and lease IDs up to 128, so a long ID is shortened with its hash.
+    static func vmName(forLease leaseId: String) -> String {
+        guard leaseId.count > 58 else { return "lease-\(leaseId)" }
+        let digest = SHA256.hash(data: Data(leaseId.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return "lease-\(leaseId.prefix(33))-\(digest)"
     }
 
     /// Selects the fail-closed `VMSecurityPolicy` for a newly provisioned VM:
@@ -1949,11 +2050,18 @@ actor VirtualizationWorkerExecutor: WorkerJobExecuting {
                 guard leases[leaseId] == nil else {
                     return .failed("A VM is already running for lease '\(leaseId)'")
                 }
+                guard relaySession?.isActive != false else {
+                    return .failed("No authenticated egress relay session is active (fail-closed)")
+                }
                 let vcpus = max(MacOSVMConstants.minimumVCPUs, payload?.vcpu ?? MacOSVMConstants.defaultVCPUs)
-                let memBytes = UInt64(max(2, payload?.memoryGib ?? 4)) * 1_073_741_824
+                let memoryGib = max(2, payload?.memoryGib ?? 4)
+                guard vcpus <= Self.maxRequestedSize, memoryGib <= Self.maxRequestedSize else {
+                    return .failed("Requested VM size is out of range")
+                }
+                let memBytes = UInt64(memoryGib) * 1_073_741_824
                 let securityPolicy = try resolvedVMSecurityPolicy()
                 let profile = VMProfile(
-                    name: "lease-\(leaseId.prefix(16))",
+                    name: Self.vmName(forLease: leaseId),
                     baseImagePath: baseImagePath,
                     auxiliaryStorageTemplatePath: auxiliaryStoragePath,
                     hardwareModelPath: hardwareModelPath,
@@ -2139,6 +2247,9 @@ actor WorkerDaemon {
     private let relayTLSTrustAnchors: [SecCertificate]?
     private let sn118: SN118NodeClient?
     private var sn118Report: Task<Void, Never>?
+    /// Shared with the VM executor, so every VM uses this worker's authenticated relay session.
+    private let vmRelaySession = WorkerRelaySession()
+    private let antiTamper: any AntiTamperChecking
     private let logger: @Sendable (String) -> Void
 
     private var nodeId: String?
@@ -2165,6 +2276,7 @@ actor WorkerDaemon {
         executor: (any WorkerJobExecuting)? = nil,
         desktopController: OwnerDesktopController? = nil,
         attestationService: HardwareAttestationService? = nil,
+        antiTamper: any AntiTamperChecking = AntiTamperGuard(),
         logger: @escaping @Sendable (String) -> Void = { line in
             if let data = (line + "\n").data(using: .utf8) {
                 FileHandle.standardError.write(data)
@@ -2197,7 +2309,18 @@ actor WorkerDaemon {
         }
 
         self.config = config
-        self.backend = MacComputeBackendClient(baseURL: config.backendURL, apiToken: config.apiToken)
+        guard Self.isAllowedBackend(config.backendURL, accessPolicy: config.accessPolicy) else {
+            throw WorkerDaemonError.invalidBackendURL(
+                "'\(config.backendURL.absoluteString)' must use https (http only on loopback, and never with public_pool)"
+            )
+        }
+        // On a public worker the Mac's owner is not the renter, so a certificate the owner trusts must
+        // not be able to stand in for Ditto's servers.
+        let publicPoolRoots = config.accessPolicy == .publicPool ? try SystemTrust.rootCertificates() : nil
+        self.backend = MacComputeBackendClient(
+            baseURL: config.backendURL, apiToken: config.apiToken, trustAnchors: publicPoolRoots
+        )
+        self.antiTamper = antiTamper
 
         let attestDir = config.attestationStorageDirectory
             ?? Self.defaultAttestationDirectory(leaseRoot: config.leaseRoot)
@@ -2224,7 +2347,7 @@ actor WorkerDaemon {
             }
             self.relayTLSTrustAnchors = try DittoEgressRelayClient.loadCertificates(fromPEMOrDERFileAt: caPath)
         } else {
-            self.relayTLSTrustAnchors = nil
+            self.relayTLSTrustAnchors = publicPoolRoots
         }
 
         let resolvedDesktopController: OwnerDesktopController?
@@ -2266,12 +2389,21 @@ actor WorkerDaemon {
                     auxiliaryStoragePath: config.vmAuxStoragePath,
                     accessPolicy: config.accessPolicy,
                     enableInteractiveDesktop: config.enableDesktop,
-                    desktopController: resolvedDesktopController
+                    desktopController: resolvedDesktopController,
+                    relaySession: vmRelaySession
                 )
             }
         }
 
         self.logger = logger
+    }
+
+    static func isAllowedBackend(_ url: URL, accessPolicy: WorkerAccessPolicy) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "https": return true
+        case "http": return accessPolicy == .ownerOnly && ["127.0.0.1", "::1", "[::1]", "localhost"].contains(url.host?.lowercased() ?? "")
+        default: return false
+        }
     }
 
     static let publicPoolDriverMessage =
@@ -2671,7 +2803,8 @@ actor WorkerDaemon {
         )
         return HostSecurityVerifier.collectPosture(
             attestationService: attestationService,
-            enforceDenyAttach: false,
+            antiTamper: antiTamper,
+            enforceDenyAttach: config.accessPolicy == .publicPool,
             jobIsolation: jobIsolation,
             networkPolicy: policy
         )
@@ -2702,6 +2835,12 @@ actor WorkerDaemon {
 
     private func performMaintenanceTick(nodeId: String) async {
         guard !stopRequested && !Task.isCancelled else { return }
+        if config.accessPolicy == .publicPool, antiTamper.isDebuggerAttached() {
+            logger("[mac-runner worker] a debugger is attached; stopping all renter VMs and the worker")
+            stopRequested = true
+            await executor.cleanupAllLeases()
+            return
+        }
         await performRelayRenewalIfNeeded(nodeId: nodeId)
         guard !stopRequested && !Task.isCancelled else { return }
         await performHeartbeatIfNeeded(nodeId: nodeId)
@@ -2724,6 +2863,7 @@ actor WorkerDaemon {
             relayRetryNotBefore = Date().addingTimeInterval(backoffSeconds)
             logger("[mac-runner worker] egress relay renewal failed (fail-closed; retry in \(Int(backoffSeconds))s): \(error.localizedDescription)")
             bridge?.attachRelay(nil)
+            vmRelaySession.clear()
             relayClient?.disconnect()
             relayClient = nil
         }
@@ -2769,6 +2909,9 @@ actor WorkerDaemon {
 
     private func establishAuthenticatedRelaySession(nodeId: String) async throws {
         let session = try await backend.createEgressSession(nodeId: nodeId)
+        guard session.nodeId == nodeId else {
+            throw WorkerDaemonError.egressSessionUnavailable("The session was issued to another node")
+        }
         let parsedEndpoint: ParsedRelayEndpoint
         do {
             parsedEndpoint = try DittoEgressRelayClient.parseEndpoint(session.relayEndpoint)
@@ -2836,6 +2979,13 @@ actor WorkerDaemon {
         let effectiveExpiry = min(sessionExpiry, authExpiry)
         let remaining = effectiveExpiry.timeIntervalSince(now)
         let renewMargin = min(60.0, max(1.0, remaining * 0.2))
+        vmRelaySession.update(WorkerRelaySession.Credentials(
+            endpoint: session.relayEndpoint,
+            sessionToken: session.sessionToken,
+            expiresAt: effectiveExpiry,
+            trustAnchors: relayTLSTrustAnchors,
+            timeoutSeconds: config.relayTimeoutSeconds
+        ))
         self.relayExpiresAt = effectiveExpiry
         self.relayRenewAt = effectiveExpiry.addingTimeInterval(-renewMargin)
         self.relayRenewalFailureCount = 0
@@ -2847,6 +2997,7 @@ actor WorkerDaemon {
     }
 
     private func teardownTransport() async {
+        vmRelaySession.clear()
         if let activeBridge = bridge {
             activeBridge.stop()
             bridge = nil

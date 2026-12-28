@@ -622,6 +622,14 @@ enum Tier2AttestationVerifier {
             failures.append("attestation-timestamp-in-future")
         }
 
+        // The signed posture must be as fresh as the report around it.
+        if policy.requiredTier >= .tier2Confidential, let collectedAt = payload.hostSecurityPosture?.collectedAt {
+            let postureAge = now.timeIntervalSince(collectedAt)
+            if postureAge > policy.maxReportAgeSeconds || postureAge < -policy.allowedFutureSkewSeconds {
+                failures.append("host-security-posture-stale")
+            }
+        }
+
         // 3. Reject local dev overrides unconditionally when configured
         if policy.rejectDevOverrides && payload.devOverride {
             failures.append("dev-override-rejected")
@@ -673,9 +681,7 @@ enum Tier2AttestationVerifier {
             }
 
             // Cross-check binary SHA-256 consistency
-            if let topHash = payload.runnerBinarySHA256,
-               let postureHash = posture.codeSignature.binarySHA256,
-               topHash != postureHash {
+            if payload.runnerBinarySHA256?.lowercased() != posture.codeSignature.binarySHA256?.lowercased() {
                 failures.append("binary-sha256-inconsistent")
             }
 

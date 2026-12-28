@@ -94,11 +94,12 @@ struct UninstallService {
         for runner in runners {
             let isolation = runner.effectiveIsolationMode(global: globalIsolationMode)
             let url = RunnerDirectory.directoryURL(for: runner.id, isolation: isolation, currentHome: homeDirectory, usersRoot: usersRoot)
-            guard fileManager.fileExists(atPath: url.path) else { continue }
-            seenWorkspaces.insert(canonicalPath(url))
+            guard fileManager.fileExists(atPath: url.path), isUnredirected(url, isolation: isolation) else { continue }
+            let path = workspacePath(url, isolation: isolation)
+            seenWorkspaces.insert(path)
             items.append(
                 UninstallItem(
-                    path: canonicalPath(url),
+                    path: path,
                     category: .runnerWorkspace,
                     bytes: allocatedSize(of: url),
                     requiresSudo: isRemovableOnlyWithSudo(isolation)
@@ -108,7 +109,7 @@ struct UninstallService {
 
         // Workspaces on disk that no longer have a config entry.
         for orphan in orphanedWorkspaces(runners: runners, globalIsolationMode: globalIsolationMode)
-        where !seenWorkspaces.contains(canonicalPath(URL(fileURLWithPath: orphan.path))) {
+        where !seenWorkspaces.contains(orphan.path) {
             items.append(orphan)
         }
 
@@ -182,13 +183,15 @@ struct UninstallService {
             for child in children {
                 let name = child.lastPathComponent
                 // Only ever consider UUID-named directories, so a stray file is left alone.
+                let path = workspacePath(child, isolation: isolation)
                 guard UUID(uuidString: name) != nil,
                       !configured.contains(name.lowercased()),
-                      seen.insert(canonicalPath(child)).inserted else { continue }
+                      isUnredirected(child, isolation: isolation),
+                      seen.insert(path).inserted else { continue }
 
                 results.append(
                     UninstallItem(
-                        path: canonicalPath(child),
+                        path: path,
                         category: .orphanedWorkspace,
                         bytes: allocatedSize(of: child),
                         requiresSudo: isRemovableOnlyWithSudo(isolation)
@@ -361,6 +364,21 @@ struct UninstallService {
     private func canonicalPath(_ url: URL) -> String {
         let parent = url.deletingLastPathComponent().resolvingSymlinksInPath()
         return parent.appendingPathComponent(url.lastPathComponent).standardizedFileURL.path
+    }
+
+    /// A dedicated user's path is kept as written. Resolving it would follow links that CI jobs can
+    /// plant, and list somebody else's directory for deletion.
+    private func workspacePath(_ url: URL, isolation: IsolationMode) -> String {
+        isRemovableOnlyWithSudo(isolation) ? url.standardizedFileURL.path : canonicalPath(url)
+    }
+
+    /// False when a dedicated user's `.mac-runner`, `runners` or workspace is a link.
+    private func isUnredirected(_ url: URL, isolation: IsolationMode) -> Bool {
+        guard isRemovableOnlyWithSudo(isolation) else { return true }
+        let runners = url.deletingLastPathComponent()
+        return [url, runners, runners.deletingLastPathComponent()].allSatisfy {
+            (try? fileManager.attributesOfItem(atPath: $0.path))?[.type] as? FileAttributeType == .typeDirectory
+        }
     }
 
     private func isRemovableOnlyWithSudo(_ isolation: IsolationMode) -> Bool {

@@ -1192,7 +1192,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
             Thread.sleep(forTimeInterval: 0.2)
         }
 
-        let relayClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(port)")
+        let relayClient = DittoEgressRelayClient(endpoint: "tcp://127.0.0.1:\(port)")
         try relayClient.connect(timeoutSeconds: 2)
         defer { relayClient.disconnect() }
 
@@ -1320,7 +1320,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
             }
         }
 
-        let trickleClient = DittoEgressRelayClient(endpoint: "127.0.0.1:\(tricklePort)", frameAssemblyTimeoutSeconds: 0.5)
+        let trickleClient = DittoEgressRelayClient(endpoint: "tcp://127.0.0.1:\(tricklePort)", frameAssemblyTimeoutSeconds: 0.5)
         try trickleClient.connect(timeoutSeconds: 2)
         defer { trickleClient.disconnect() }
 

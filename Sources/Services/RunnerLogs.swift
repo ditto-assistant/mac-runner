@@ -86,6 +86,12 @@ enum RunnerLogs {
         guard fd >= 0 else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
+        // CI jobs can hard-link another of the host user's files here, and appending would corrupt it.
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            close(fd)
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
+        }
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 

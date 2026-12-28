@@ -799,7 +799,18 @@ class RunnerManager: ObservableObject {
                     id: id.uuidString,
                     config: containerConfig
                 )
-                try await containerService.startContainer(container)
+                do {
+                    try await containerService.startContainer(container)
+                } catch {
+                    // Otherwise a half-started VM and its disk would stay behind.
+                    do {
+                        try await containerService.deleteContainer(id: id.uuidString)
+                    } catch let cleanupError {
+                        // The next start of this runner clears whatever is left.
+                        logRunnerEvent(for: runner, message: "Could not clean up the failed container: \(cleanupError.localizedDescription)")
+                    }
+                    throw error
+                }
 
                 // Store container reference
                 runnerContainers[id] = container
@@ -1740,6 +1751,11 @@ class RunnerManager: ObservableObject {
     nonisolated static func makeDirectory(_ parent: String, _ name: String) throws -> URL {
         let url = URL(fileURLWithPath: parent).appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        // Containers get this folder writable, so a link here would share whatever it points to.
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            throw CocoaError(.fileWriteInvalidFileName, userInfo: [NSFilePathErrorKey: url.path])
+        }
         return url
     }
 
