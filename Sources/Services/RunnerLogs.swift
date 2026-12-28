@@ -76,13 +76,30 @@ enum RunnerLogs {
         return latestDiagnosticsLogPath(runnerDirectory: runnerDirectory, prefix: prefix)
     }
 
+    // MARK: - Opening
+
+    /// Whether `path` is in the home of a user other than this one, which here means the service user.
+    static func isInOtherHome(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
+        // File names ignore case on most Macs, and two users never have homes that differ only in case.
+        let path = path.lowercased()
+        return path.hasPrefix("/users/") && !path.hasPrefix(home.lowercased() + "/")
+    }
+
+    /// CI jobs control every folder above a service user's log, so no part of that path may be a link.
+    /// The user's own folders may be, for example to keep runners on another disk.
+    private static func noFollowFlag(_ path: String, _ inOtherHome: Bool?) -> Int32 {
+        (inOtherHome ?? isInOtherHome(path)) ? O_NOFOLLOW_ANY : O_NOFOLLOW
+    }
+
     // MARK: - Writing
 
     /// Open (creating if needed) a log for appending without truncating it.
     /// Uses `O_NOFOLLOW | O_CLOEXEC` and `0o600` permissions to block symlink overwrite attacks
     /// and prevent world-readable runner logs.
-    static func openForAppending(_ path: String) throws -> FileHandle {
-        let fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    static func openForAppending(_ path: String, inOtherHome: Bool? = nil) throws -> FileHandle {
+        // Non-blocking, because opening a named pipe would otherwise wait for a reader.
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | noFollowFlag(path, inOtherHome)
+        let fd = open(path, flags, 0o600)
         guard fd >= 0 else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
@@ -92,10 +109,25 @@ enum RunnerLogs {
             close(fd)
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
+        // The runner inherits this descriptor and expects ordinary, blocking writes.
+        _ = fcntl(fd, F_SETFL, O_APPEND)
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     // MARK: - Reading
+
+    /// Opens a log only if it is a regular file. CI jobs can replace their logs, and a link would show
+    /// another file's contents while a named pipe would block the app until someone wrote to it.
+    static func openForReading(_ path: String, inOtherHome: Bool? = nil) -> FileHandle? {
+        let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | noFollowFlag(path, inOtherHome))
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            close(fd)
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
 
     /// The last `count` lines of the file at `path` (reads at most `maxBytes` from the end).
     static func lastLines(of path: String, count: Int, maxBytes: UInt64 = 4 * 1024 * 1024) -> [String] {
@@ -105,7 +137,7 @@ enum RunnerLogs {
     /// The last `count` lines plus the file offset the read ended at, so a
     /// `LogFollower` can continue from exactly there without missing lines.
     static func tail(of path: String, count: Int, maxBytes: UInt64 = 4 * 1024 * 1024) -> (lines: [String], endOffset: UInt64) {
-        guard let handle = FileHandle(forReadingAtPath: path) else { return ([], 0) }
+        guard let handle = openForReading(path) else { return ([], 0) }
         defer { try? handle.close() }
 
         let size = (try? handle.seekToEnd()) ?? 0
@@ -252,7 +284,7 @@ final class LogFollower {
             pending = Data()
         }
         fileID = currentID
-        guard size > offset, let handle = FileHandle(forReadingAtPath: path) else { return [] }
+        guard size > offset, let handle = RunnerLogs.openForReading(path) else { return [] }
         defer { try? handle.close() }
 
         try? handle.seek(toOffset: offset)

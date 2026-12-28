@@ -99,7 +99,49 @@ final class AttestationBindingTests: XCTestCase {
         XCTAssertFalse(HostSecurityVerifier.collectPosture(mdmAttestationCertPath: file.path).mdm.attestationCertificateChainValid)
     }
 
+    func testDeviceCertificateMustNameThisMac() throws {
+        guard let serial = HostSecurityVerifier.hardwareSerialNumber() else { throw XCTSkip("This Mac has no serial number") }
+        let (root, own) = try issueCertificate(name: "mac-runner-\(serial)", extensions: "")
+        let (otherRoot, other) = try issueCertificate(name: "mac-runner-C02OTHER1234", extensions: "")
+        // Apple's attestation certificates carry the serial number in their own extension.
+        let (appleRoot, apple) = try issueCertificate(name: "device", extensions: "1.2.840.113635.100.8.9.1=ASN1:UTF8String:\(serial)\n")
+
+        for (root, leaf, accepted) in [(root, own, true), (otherRoot, other, false), (appleRoot, apple, true)] {
+            let posture = HostSecurityVerifier.checkMDMPosture(attestationCertPath: leaf, pinnedRootCertPath: root)
+            XCTAssertEqual(posture.attestationCertificateChainValid, accepted, posture.attestationError ?? "accepted")
+        }
+        for missing in [nil, " "] as [String?] {
+            let unknown = HostSecurityVerifier.checkMDMPosture(
+                attestationCertPath: other, pinnedRootCertPath: otherRoot, macSerialNumber: missing
+            )
+            XCTAssertFalse(unknown.attestationCertificateChainValid)
+            XCTAssertNotNil(unknown.attestationError)
+        }
+    }
+
     // MARK: - Helpers
+
+    /// Paths of a new root certificate and of a device certificate it signed.
+    private func issueCertificate(name: String, extensions: String) throws -> (root: String, leaf: String) {
+        let directory = tempDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func file(_ name: String) -> String { directory.appendingPathComponent(name).path }
+        try "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\n\(extensions)".write(toFile: file("ext"), atomically: true, encoding: .utf8)
+        let newKey = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-nodes"]
+        for arguments in [
+            ["req", "-x509"] + newKey + [
+                "-keyout", file("root.key"), "-out", file("root.pem"), "-days", "2", "-sha256", "-subj", "/CN=Test Root",
+                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"
+            ],
+            ["req", "-new"] + newKey + ["-keyout", file("leaf.key"), "-out", file("leaf.csr"), "-subj", "/CN=\(name)"],
+            ["x509", "-req", "-in", file("leaf.csr"), "-CA", file("root.pem"), "-CAkey", file("root.key"), "-CAcreateserial",
+             "-out", file("leaf.pem"), "-days", "2", "-sha256", "-extfile", file("ext")]
+        ] {
+            let result = HostSecurityVerifier.runTool("/usr/bin/openssl", arguments: arguments, timeoutSeconds: 10)
+            XCTAssertEqual(result.exitCode, 0, result.output)
+        }
+        return (file("root.pem"), file("leaf.pem"))
+    }
 
     private let binaryHash = String(repeating: "ab", count: 32)
 

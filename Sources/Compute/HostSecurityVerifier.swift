@@ -478,7 +478,8 @@ enum ManagedDeviceAttestationVerifier {
         if let subjectSummary, names(subjectSummary, identifier: expected) {
             return true
         }
-        let keys: [CFString] = [kSecOIDX509V1SubjectName, kSecOIDSubjectAltName]
+        // The last one is where Apple's Managed Device Attestation puts the serial number.
+        let keys: [CFString] = [kSecOIDX509V1SubjectName, kSecOIDSubjectAltName, "1.2.840.113635.100.8.9.1" as CFString]
         guard let values = SecCertificateCopyValues(cert, keys as CFArray, nil) as? [String: Any] else {
             return false
         }
@@ -915,8 +916,7 @@ enum HostSecurityVerifier {
         networkPolicy: VMNetworkPolicy? = nil,
         expectedTeamID: String? = nil,
         mdmAttestationCertPath: String? = nil,
-        mdmPinnedRootCertPath: String? = nil,
-        expectedHardwareIdentifier: String? = nil
+        mdmPinnedRootCertPath: String? = nil
     ) -> HostSecurityPosture {
         let denyResult: DenyAttachResult = enforceDenyAttach
             ? antiTamper.enableDenyAttach(forceInTests: false)
@@ -930,7 +930,6 @@ enum HostSecurityVerifier {
         let mdm = checkMDMPosture(
             attestationCertPath: mdmAttestationCertPath,
             pinnedRootCertPath: mdmPinnedRootCertPath,
-            expectedHardwareIdentifier: expectedHardwareIdentifier,
             strictProductionMode: true
         )
         let seAvailable = SecureEnclave.isAvailable
@@ -1501,7 +1500,7 @@ enum HostSecurityVerifier {
     static func checkMDMPosture(
         attestationCertPath: String? = nil,
         pinnedRootCertPath: String? = nil,
-        expectedHardwareIdentifier: String? = nil,
+        macSerialNumber: String? = hardwareSerialNumber(),
         strictProductionMode: Bool = true
     ) -> MDMPosture {
         let profiles = runTool("/usr/bin/profiles", arguments: ["status", "-type", "enrollment"])
@@ -1515,14 +1514,18 @@ enum HostSecurityVerifier {
         var certSHA: String?
         var certErr: String?
 
-        if let certPath = attestationCertPath, !certPath.isEmpty {
+        // Without an identifier the chain check would accept another Mac's certificate.
+        let identifier = macSerialNumber?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let certPath = attestationCertPath, !certPath.isEmpty, identifier.isEmpty {
+            certErr = "This Mac's serial number is not available, so the certificate cannot be matched to it"
+        } else if let certPath = attestationCertPath, !certPath.isEmpty {
             do {
                 let certData = try readRegularFileSafely(atPath: certPath, maxBytes: 256 * 1024)
                 let rootData = try pinnedRootCertPath.map { try readRegularFileSafely(atPath: $0, maxBytes: 256 * 1024) }
                 let result = ManagedDeviceAttestationVerifier.verifyCertificateChain(
                     leafAndIntermediatesData: certData,
                     pinnedRootsData: rootData,
-                    expectedHardwareIdentifier: expectedHardwareIdentifier,
+                    expectedHardwareIdentifier: identifier,
                     strictProductionMode: strictProductionMode
                 )
                 certValid = result.isValid
@@ -1561,6 +1564,17 @@ enum HostSecurityVerifier {
     }
 
     // MARK: - Helpers
+
+    /// This Mac's serial number, or `nil` where there is none, as in some virtual machines.
+    static func hardwareSerialNumber() -> String? {
+        let device = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard device != 0 else { return nil }
+        defer { IOObjectRelease(device) }
+        let serial = IORegistryEntryCreateCFProperty(
+            device, kIOPlatformSerialNumberKey as CFString, kCFAllocatorDefault, 0
+        )?.takeRetainedValue() as? String
+        return serial?.isEmpty == false ? serial : nil
+    }
 
     /// Resolves the kernel-reported executable path via `_NSGetExecutablePath` + `realpath`,
     /// never trusting attacker-controllable `argv[0]`.

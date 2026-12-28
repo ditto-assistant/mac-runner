@@ -47,7 +47,8 @@ struct WorkerSandboxConfig: Codable, Sendable, Equatable {
     var controlPlaneEndpoint: String
     /// Optional explicit binary path allowed for `process-exec` (e.g. `/usr/local/bin/mac-runner`).
     var workerBinaryPath: String?
-    /// Whether to permit loopback (`127.0.0.1`) socket IPC (for local sidecar integration).
+    /// Whether to permit listening on loopback (`127.0.0.1`) for local sidecar clients. Connecting out
+    /// to other loopback services stays denied.
     var allowLoopbackIPC: Bool
 
     init(
@@ -370,10 +371,9 @@ enum WorkerSandbox {
         lines.append(relayRule)
         lines.append(controlRule)
         if config.allowLoopbackIPC {
-            lines.append(";; Optional loopback IPC for authenticated sidecar communication")
+            lines.append(";; Optional loopback listener for authenticated sidecar clients (no outbound connections)")
             lines.append("(allow network-bind (local ip \"localhost:*\"))")
             lines.append("(allow network-inbound (local ip \"localhost:*\"))")
-            lines.append("(allow network-outbound (remote ip \"localhost:*\"))")
         }
         lines.append("")
 
@@ -479,8 +479,9 @@ enum WorkerSandbox {
             "pass out quick proto tcp from any to \(control.host) port \(control.port) user \(user)"
         ]
         if config.allowLoopbackIPC {
-            rules.append("# Optional loopback IPC")
-            rules.append("pass out quick proto tcp from any to { 127.0.0.1, ::1 } user \(user)")
+            // The state lets replies to a client through; connections the worker opens itself have none.
+            rules.append("# Optional loopback listener for sidecar clients")
+            rules.append("pass in quick on lo0 proto tcp from any to { 127.0.0.1, ::1 } user \(user) flags S/SA keep state")
         }
         rules.append("# Fail-closed drop for all other outbound TCP/UDP from \(user)")
         rules.append("block drop out quick proto { tcp udp } user \(user)")
