@@ -148,3 +148,15 @@ More fixes for issues reported through GitHub Private Vulnerability Reporting.
 | **P9-06** | **Medium** | `WorkerDaemon.swift` (`collectLivePosture`) | `public_pool` workers never blocked debuggers. | They deny debugger attachment and stop if one is attached. | `testPublicWorkersRefuseDebuggers` |
 | **P9-07** | **Low** | `UserspaceNetworkBridge.swift` | Frames from the relay reached the guest unfiltered, and guests could send VLAN-tagged or source-routed packets. | Only ordinary IP traffic from public addresses is delivered, and those packets are dropped. | `testOnlyOrdinaryPublicTrafficReachesTheGuest`, `testGuestCannotSendTaggedOrSourceRoutedPackets` |
 | **P9-08** | **Low** | `WorkerDaemon.swift`, `VMDriver.swift`, `RunnerManager.swift` | A VM or container that failed to start stayed on disk, an oversized request could overflow, and disks or container folders that were links were accepted. | Failed starts are cleaned up, sizes are bounded, and guest disks must be private files in their own folder. | `testFailedStartLeavesNoVMBehindAndSizesAreBounded`, `testGuestDisksMustBePrivateFilesInTheirWorkspace`, `testContainerFoldersAreNeverLinks` |
+
+---
+
+## Pass 10: Externally Reported Findings (2026-12-28)
+
+More fixes for issues reported through GitHub Private Vulnerability Reporting.
+
+| ID | Severity | Location | Issue | Fix Applied | Regression Test |
+|---|---|---|---|---|---|
+| **P10-01** | **Medium** | `RunnerLogs.swift`, `ProcessManager.swift`, `RunnerManager.swift` | A dedicated user's CI job could replace its log with a named pipe, which froze the app, or with a link, which showed another file. By linking the folder above it, the job could have runner events written to a `runner.log` elsewhere. | Only regular files are read, without waiting. No part of a service user's log path may be a link. | `testPlantedLogsAreNeitherFollowedNorWaitedFor`, `testServiceUserLogsAreNotOpenedThroughALinkedFolder` |
+| **P10-02** | **Low** | `WorkerSandbox.swift` | The daemon from `install-daemon` could connect to every other service on the Mac's loopback address, although it only needs to answer clients. | The Seatbelt profile and the `pf` rules allow incoming loopback connections only. | `WorkerLoopbackBoundaryTests` |
+| **P10-03** | **Low** | `HostSecurityVerifier.swift` (device attestation) | `security-check` accepted a device certificate issued for another Mac. | The certificate must name this Mac's serial number, in its subject, alternative name or Apple's attestation extension. | `testDeviceCertificateMustNameThisMac` |

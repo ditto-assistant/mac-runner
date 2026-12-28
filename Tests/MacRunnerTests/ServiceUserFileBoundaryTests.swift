@@ -114,8 +114,57 @@ final class ServiceUserFileBoundaryTests: XCTestCase {
         let log = tempDir.appendingPathComponent("runner.log")
         try FileManager.default.linkItem(at: file, to: log)
         XCTAssertThrowsError(try RunnerLogs.openForAppending(log.path))
+        XCTAssertNil(RunnerLogs.openForReading(log.path))
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "precious")
         XCTAssertNoThrow(try RunnerLogs.openForAppending(tempDir.appendingPathComponent("ordinary.log").path).close())
+    }
+
+    func testServiceUserLogsAreNotOpenedThroughALinkedFolder() throws {
+        // The temporary folder itself is behind a link (/var), so use its real path.
+        let root = URL(fileURLWithPath: try XCTUnwrap(realpath(tempDir.path, nil).map { String(cString: $0) }))
+        let linked = root.appendingPathComponent("linked")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: victim)
+        XCTAssertThrowsError(
+            try RunnerLogs.openForAppending(linked.appendingPathComponent("runner.log").path, inOtherHome: true)
+        )
+        XCTAssertNil(RunnerLogs.openForReading(linked.appendingPathComponent("secret.txt").path, inOtherHome: true))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: victim.path), ["secret.txt"])
+
+        let log = root.appendingPathComponent("runner.log")
+        for line in ["one\n", "two\n"] {
+            let handle = try RunnerLogs.openForAppending(log.path, inOtherHome: true)
+            XCTAssertEqual(fcntl(handle.fileDescriptor, F_GETFL) & O_NONBLOCK, 0)
+            handle.write(Data(line.utf8))
+            try handle.close()
+        }
+        XCTAssertEqual(RunnerLogs.lastLines(of: log.path, count: 5), ["one", "two"])
+
+        let runner = ".mac-runner/runners/x/runner.log"
+        XCTAssertTrue(RunnerLogs.isInOtherHome("/Users/_macrunner/\(runner)", home: "/Users/alice"))
+        XCTAssertTrue(RunnerLogs.isInOtherHome("/USERS/_macrunner/\(runner)", home: "/Users/alice"))
+        XCTAssertTrue(RunnerLogs.isInOtherHome("/Users/alice2/\(runner)", home: "/Users/alice"))
+        XCTAssertFalse(RunnerLogs.isInOtherHome("/Users/alice/\(runner)", home: "/Users/alice"))
+        XCTAssertFalse(RunnerLogs.isInOtherHome("/users/alice/\(runner)", home: "/Users/Alice"))
+        XCTAssertFalse(RunnerLogs.isInOtherHome("/Volumes/Data/alice/\(runner)", home: "/Volumes/Data/alice"))
+    }
+
+    func testPlantedLogsAreNeitherFollowedNorWaitedFor() throws {
+        let link = tempDir.appendingPathComponent("link.log").path
+        try "precious\n".write(to: victim.appendingPathComponent("secret.txt"), atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: victim.appendingPathComponent("secret.txt").path)
+        XCTAssertEqual(RunnerLogs.tail(of: link, count: 10).lines, [])
+        XCTAssertEqual(LogFollower(path: link, offset: 0).readNewLines(), [])
+
+        // Opening a pipe nobody writes to used to block the app's main thread for good.
+        let pipe = tempDir.appendingPathComponent("pipe.log").path
+        XCTAssertEqual(mkfifo(pipe, 0o600), 0)
+        let done = expectation(description: "a pipe is refused at once")
+        DispatchQueue.global().async {
+            XCTAssertNil(JobLogTracker(path: pipe).currentJob)
+            XCTAssertNil(try? RunnerLogs.openForAppending(pipe))
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
     }
 
     // MARK: - Helpers
