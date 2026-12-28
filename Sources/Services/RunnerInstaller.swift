@@ -621,7 +621,7 @@ final class RunnerInstaller: @unchecked Sendable {
             """
             set -- \(pair); url="$1"; expected_sha="$2"; \
             echo "Downloading runner from: $url"; rm -f runner.tar.gz; \
-            if curl -fsSL --retry 2 -o runner.tar.gz "$url"; then \
+            if curl -fsSL --retry 2 -o runner.tar.gz "$url" && [ -s runner.tar.gz ]; then \
             actual_sha="$(/usr/bin/shasum -a 256 runner.tar.gz | /usr/bin/awk '{print $1}')"; \
             if [ "$actual_sha" != "$expected_sha" ]; then \
             echo "ERROR: runner archive SHA-256 mismatch (expected $expected_sha, got $actual_sha)" >&2; \
