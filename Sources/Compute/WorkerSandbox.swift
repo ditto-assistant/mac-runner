@@ -108,6 +108,43 @@ enum WorkerSandbox {
 
     static let sandboxExecPath = "/usr/bin/sandbox-exec"
 
+    /// Explicit non-process `sysctl-read` allowlist shared by `WorkerSandbox` and per-lease
+    /// `SandboxedWorkspaceExecutor` Seatbelt profiles. Blocks bulk process enumeration
+    /// (`KERN_PROC_ALL` / `KERN_PROC_UID`) while preserving hardware/OS metadata and toolchain queries.
+    static let safeSysctlReadRules: [String] = [
+        "(allow sysctl-read",
+        "    (sysctl-name-prefix \"hw.\")",
+        "    (sysctl-name-prefix \"machdep.cpu.\")",
+        "    (sysctl-name \"kern.argmax\")",
+        "    (sysctl-name \"kern.boottime\")",
+        "    (sysctl-name \"kern.clockrate\")",
+        "    (sysctl-name \"kern.hostname\")",
+        "    (sysctl-name \"kern.hv_support\")",
+        "    (sysctl-name \"kern.hv_vmm_present\")",
+        "    (sysctl-name \"kern.maxfiles\")",
+        "    (sysctl-name \"kern.maxfilesperproc\")",
+        "    (sysctl-name \"kern.maxproc\")",
+        "    (sysctl-name \"kern.maxvnodes\")",
+        "    (sysctl-name \"kern.ngroups\")",
+        "    (sysctl-name \"kern.osproductversion\")",
+        "    (sysctl-name \"kern.osrelease\")",
+        "    (sysctl-name \"kern.osrevision\")",
+        "    (sysctl-name \"kern.ostype\")",
+        "    (sysctl-name \"kern.osversion\")",
+        "    (sysctl-name \"kern.pagesize\")",
+        "    (sysctl-name \"kern.proc.pid\")",
+        "    (sysctl-name-prefix \"kern.proc.pid.\")",
+        "    (sysctl-name \"kern.safeboot\")",
+        "    (sysctl-name \"kern.saved_ids\")",
+        "    (sysctl-name \"kern.secure_kernel\")",
+        "    (sysctl-name \"kern.usrstack\")",
+        "    (sysctl-name \"kern.usrstack64\")",
+        "    (sysctl-name \"kern.version\")",
+        "    (sysctl-name \"security.mac.sandbox.sentinel\")",
+        "    (sysctl-name \"vm.pagesize\")",
+        ")"
+    ]
+
     /// Validates an unprivileged system/service username (must not be `root`, must match strict POSIX rules).
     static func isValidServiceUser(_ username: String) -> Bool {
         guard UserIsolationService.isValidUsername(username),
@@ -119,49 +156,67 @@ enum WorkerSandbox {
         return true
     }
 
-    /// Validates paths interpolated into SBPL, plist, or shell scripts to prevent quoting/injection/traversal.
+    private static let forbiddenSandboxCharacters = CharacterSet(charactersIn: "\"'\\();")
+        .union(.controlCharacters)
+        .union(.newlines)
+
+    private static let protectedSystemWritePrefixes = [
+        "/applications",
+        "/library/launchdaemons",
+        "/library/launchagents",
+        "/system/library/launchdaemons",
+        "/system/library/launchagents"
+    ]
+
+    private static func isForbiddenUserHomeOrVolume(_ path: String) -> Bool {
+        var lower = path.lowercased()
+        while lower.hasPrefix("//") {
+            lower.removeFirst()
+        }
+        return lower == "/users" || lower.hasPrefix("/users/") ||
+            lower == "/volumes" || lower.hasPrefix("/volumes/")
+    }
+
+    private static func isProtectedSystemWritePath(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return protectedSystemWritePrefixes.contains { lower == $0 || lower.hasPrefix($0 + "/") }
+    }
+
+    /// Validates both raw and canonicalized paths interpolated into SBPL, plist, or shell scripts
+    /// to prevent symlink-target SBPL injection, quoting/control-character breakouts, and `/Users` bypasses.
     static func validateSandboxPath(_ path: String, label: String, forbidUserHomes: Bool) throws {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              trimmed.hasPrefix("/"),
-              trimmed != "/",
-              !trimmed.contains("\0"),
-              !trimmed.contains("\""),
-              !trimmed.contains("'"),
-              !trimmed.contains("\\"),
-              !trimmed.contains("\n"),
-              !trimmed.contains("\r"),
-              !trimmed.contains("("),
-              !trimmed.contains(")"),
-              !URL(fileURLWithPath: trimmed).pathComponents.contains("..") else {
-            throw WorkerSandboxError.invalidPath("\(label) '\(path)' must be a clean absolute path without quotes, apostrophes, parentheses, or '..'")
+              path == trimmed,
+              path.hasPrefix("/"),
+              path != "/",
+              path.rangeOfCharacter(from: forbiddenSandboxCharacters) == nil,
+              !URL(fileURLWithPath: path).pathComponents.contains("..") else {
+            throw WorkerSandboxError.invalidPath("\(label) '\(path)' must be a clean absolute path without quotes, apostrophes, parentheses, semicolons, control characters, or '..'")
         }
-        let canonical = canonicalPath(trimmed)
-        if forbidUserHomes {
-            if canonical == "/Users" || canonical.hasPrefix("/Users/") ||
-                canonical == "/Volumes" || canonical.hasPrefix("/Volumes/") {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let canonical = canonicalPath(path)
+        for candidate in [standardized, canonical] {
+            guard !candidate.isEmpty,
+                  candidate.hasPrefix("/"),
+                  candidate != "/",
+                  candidate.rangeOfCharacter(from: forbiddenSandboxCharacters) == nil else {
                 throw WorkerSandboxError.invalidPath(
-                    "\(label) '\(canonical)' must never reside inside /Users or /Volumes"
+                    "\(label) resolved path contains forbidden SBPL or control characters"
+                )
+            }
+            if forbidUserHomes && isForbiddenUserHomeOrVolume(candidate) {
+                throw WorkerSandboxError.invalidPath(
+                    "\(label) '\(candidate)' must never reside inside /Users or /Volumes"
                 )
             }
         }
     }
 
-    /// Canonicalizes symlinks (important on macOS where `/var -> /private/var` and `/tmp -> /private/tmp`)
-    /// so Seatbelt `(subpath ...)` rules match kernel vnode paths accurately.
+    /// Canonicalizes symlinks via POSIX `realpath(3)` (walking up to the deepest existing ancestor for
+    /// not-yet-created leaves) so symlinked parents and `/var`/`/tmp` resolve accurately before checks.
     static func canonicalPath(_ path: String) -> String {
-        let url = URL(fileURLWithPath: path).standardizedFileURL
-        let resolved = url.resolvingSymlinksInPath().path
-        // If leaf doesn't exist yet, resolve existing parent prefix so /var/... -> /private/var/...
-        if resolved == url.path {
-            if resolved.hasPrefix("/var/") {
-                return "/private" + resolved
-            }
-            if resolved.hasPrefix("/tmp/") || resolved == "/tmp" {
-                return "/private" + resolved
-            }
-        }
-        return resolved
+        SandboxedWorkspaceExecutor.posixCanonicalPath(path)
     }
 
     // MARK: - Seatbelt (.sb) Profile Generator
@@ -181,7 +236,11 @@ enum WorkerSandbox {
     ///   Destination IP/host pinning for non-loopback endpoints is enforced at the kernel packet filter layer by the
     ///   companion UID-scoped `pf` anchor (`generateWorkerPFEgressRules`, installed by `generateDaemonBundle`), or by
     ///   routing through a local loopback egress proxy (`127.0.0.1:<port>` / `localhost:<port>`).
-    static func generateSeatbeltProfile(config: WorkerSandboxConfig = WorkerSandboxConfig()) throws -> String {
+    static func generateSeatbeltProfile(
+        config: WorkerSandboxConfig = WorkerSandboxConfig(),
+        readyFilePath: String? = nil,
+        relayTLSCACertPath: String? = nil
+    ) throws -> String {
         try config.validate()
 
         let rawRoot = URL(fileURLWithPath: config.leaseDataRoot).standardizedFileURL.path
@@ -194,8 +253,7 @@ enum WorkerSandbox {
         var ancestorLiterals: [String] = []
         var cursor = URL(fileURLWithPath: canonRoot).deletingLastPathComponent().path
         while cursor != "/" && !cursor.isEmpty {
-            if cursor != "/Users" && !cursor.hasPrefix("/Users/") &&
-                cursor != "/Volumes" && !cursor.hasPrefix("/Volumes/") {
+            if !isForbiddenUserHomeOrVolume(cursor) {
                 ancestorLiterals.append(cursor)
             }
             let next = URL(fileURLWithPath: cursor).deletingLastPathComponent().path
@@ -216,7 +274,7 @@ enum WorkerSandbox {
             ";; Process lifecycle & basic kernel metadata",
             "(allow process-fork)",
             "(allow signal (target self))",
-            "(allow sysctl-read)",
+            Self.safeSysctlReadRules.joined(separator: "\n"),
             "(allow process-info-pidinfo (target self))",
             "(allow process-info-setcontrol (target self))",
             "",
@@ -325,9 +383,12 @@ enum WorkerSandbox {
             lines.append("    (subpath \"\(rawRoot)\")")
         }
         lines.append(")")
+        let attestationDir = WorkerDaemon.defaultAttestationDirectory(leaseRoot: rawRoot).path
+        try validateSandboxPath(attestationDir, label: "attestationDirectory", forbidUserHomes: true)
         lines.append(";; Worker identity key directory, kept outside the lease data root")
         lines.append("(allow file-read* file-write*")
-        for path in pathSpellings(WorkerDaemon.defaultAttestationDirectory(leaseRoot: rawRoot).path) {
+        for path in pathSpellings(attestationDir) {
+            try validateSandboxPath(path, label: "attestationDirectory", forbidUserHomes: true)
             lines.append("    (subpath \"\(path)\")")
         }
         lines.append(")")
@@ -377,6 +438,15 @@ enum WorkerSandbox {
         }
         lines.append("")
 
+        if let readyFilePath {
+            lines.append(try readyFileRule(for: readyFilePath).trimmingCharacters(in: .newlines))
+            lines.append("")
+        }
+        if let relayTLSCACertPath {
+            lines.append(try relayCACertRule(for: relayTLSCACertPath).trimmingCharacters(in: .newlines))
+            lines.append("")
+        }
+
         lines.append(";; EXPLICIT DEFENSE-IN-DEPTH DENIES (always win over broader rules)")
         lines.append(";; Never access any interactive user home directory (~/.aws, ~/.ssh, ~/.config, browsers, Keychains)")
         lines.append("(deny file-read* file-write* (subpath \"/Users\"))")
@@ -400,15 +470,42 @@ enum WorkerSandbox {
     /// Extra rule for the exact `--ready-file` path plus its staging name. The ready file's directory
     /// is often shared, such as `/tmp`, so it is never opened up as a whole.
     static func readyFileRule(for readyFile: String) throws -> String {
+        try validateSandboxPath(readyFile, label: "readyFilePath", forbidUserHomes: true)
         let paths = pathSpellings(readyFile)
-        for path in paths { try validateSandboxPath(path, label: "readyFilePath", forbidUserHomes: true) }
+        for path in paths {
+            try validateSandboxPath(path, label: "readyFilePath", forbidUserHomes: true)
+            if isProtectedSystemWritePath(path) {
+                throw WorkerSandboxError.invalidPath(
+                    "readyFilePath '\(path)' must not target protected application or LaunchDaemon/LaunchAgent directories"
+                )
+            }
+        }
         let parents = pathSpellings((readyFile as NSString).deletingLastPathComponent)
+        for parent in parents where parent != "/" {
+            try validateSandboxPath(parent, label: "readyFileParent", forbidUserHomes: true)
+        }
         func literals(_ paths: [String]) -> String { paths.map { "(literal \"\($0)\")" }.joined(separator: " ") }
         return """
 
         ;; Explicit --ready-file output target
         (allow file-read-metadata \(literals(parents)))
         (allow file-read* file-write* \(literals(paths + paths.map(readyFileStagingPath))))
+
+        """
+    }
+
+    /// Extra read-only rule for an explicit `--relay-ca-cert` file, validating both raw and canonical paths.
+    static func relayCACertRule(for caCertPath: String) throws -> String {
+        try validateSandboxPath(caCertPath, label: "relayTLSCACertPath", forbidUserHomes: true)
+        let paths = pathSpellings(caCertPath)
+        for path in paths {
+            try validateSandboxPath(path, label: "relayTLSCACertPath", forbidUserHomes: true)
+        }
+        let literals = paths.map { "(literal \"\($0)\")" }.joined(separator: " ")
+        return """
+
+        ;; Explicit --relay-ca-cert trust anchor (read-only)
+        (allow file-read* \(literals))
 
         """
     }

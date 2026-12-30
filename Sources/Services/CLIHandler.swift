@@ -1606,6 +1606,9 @@ enum CLIHandler {
             return
         }
 
+        // Always scrub SIDECAR_TOKEN before leaving handleSidecar (including parse or sandbox errors).
+        defer { ProcessExecutor.scrubEnvironmentSecret("SIDECAR_TOKEN") }
+
         let command: SidecarCommand
         switch SidecarCommand.parse(args) {
         case .success(let parsed):
@@ -1615,6 +1618,7 @@ enum CLIHandler {
             exitCode = 1
             return
         }
+
         if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
             do {
                 let profilePath: String
@@ -1663,6 +1667,7 @@ enum CLIHandler {
                 }
                 process.arguments = childArgs
                 try process.run()
+                ProcessExecutor.scrubEnvironmentSecret("SIDECAR_TOKEN")
                 process.waitUntilExit()
                 exitCode = process.terminationStatus
                 return
@@ -1674,8 +1679,8 @@ enum CLIHandler {
         }
 
         // Scrub SIDECAR_TOKEN from the process environment immediately after reading it
-        // so spawned child subprocesses cannot inherit the bearer secret.
-        _ = unsetenv("SIDECAR_TOKEN")
+        // so spawned child subprocesses and KERN_PROCARGS2 cannot recover the bearer secret.
+        ProcessExecutor.scrubEnvironmentSecret("SIDECAR_TOKEN")
 
         let config = SidecarConfiguration(
             port: command.port,
@@ -1730,6 +1735,11 @@ enum CLIHandler {
             return
         }
 
+        // Always scrub DITTO_API_TOKEN before leaving handleWorker (including parse or sandbox errors).
+        // The sandbox branch also scrubs immediately after process.run() so the child inherits it
+        // while minimizing the launcher's exposure window.
+        defer { ProcessExecutor.scrubEnvironmentSecret("DITTO_API_TOKEN") }
+
         let command: WorkerCommand
         switch WorkerCommand.parse(args) {
         case .success(let parsed):
@@ -1740,15 +1750,11 @@ enum CLIHandler {
             return
         }
 
-        // Always scrub DITTO_API_TOKEN before leaving handleWorker (including sandbox setup errors).
-        // The sandbox branch also scrubs immediately after process.run() so the child inherits it
-        // while minimizing the launcher's exposure window.
-        defer { _ = unsetenv("DITTO_API_TOKEN") }
-
         if command.sandbox && !WorkerSandbox.isCurrentProcessSandboxed() {
             do {
                 let attestationDir = WorkerDaemon.defaultAttestationDirectory(leaseRoot: command.leaseRoot).path
                 for directory in [command.leaseRoot, attestationDir] {
+                    try WorkerSandbox.validateSandboxPath(directory, label: "leaseRoot", forbidUserHomes: true)
                     try FileManager.default.createDirectory(
                         atPath: directory,
                         withIntermediateDirectories: true,
@@ -1766,16 +1772,11 @@ enum CLIHandler {
                     profilePath = explicitPath
                 } else {
                     let config = command.makeSandboxConfig(workerBinaryPath: CommandLine.arguments.first)
-                    var profile = try WorkerSandbox.generateSeatbeltProfile(config: config)
-                    if let readyFile = command.readyFilePath {
-                        profile += try WorkerSandbox.readyFileRule(for: readyFile)
-                    }
-                    if let caCertPath = command.relayTLSCACertPath {
-                        try WorkerSandbox.validateSandboxPath(caCertPath, label: "relayTLSCACertPath", forbidUserHomes: true)
-                        let canonCA = WorkerSandbox.canonicalPath(caCertPath)
-                        profile += "\n;; Explicit --relay-ca-cert trust anchor (read-only)\n"
-                        profile += "(allow file-read* (literal \"\(canonCA)\"))\n"
-                    }
+                    let profile = try WorkerSandbox.generateSeatbeltProfile(
+                        config: config,
+                        readyFilePath: command.readyFilePath,
+                        relayTLSCACertPath: command.relayTLSCACertPath
+                    )
                     let tmp = FileManager.default.temporaryDirectory
                         .appendingPathComponent("mac-runner-worker-\(UUID().uuidString).sb")
                     try profile.write(to: tmp, atomically: true, encoding: .utf8)
@@ -1847,7 +1848,7 @@ enum CLIHandler {
                 }
                 // Scrub DITTO_API_TOKEN from the long-lived launcher immediately after the
                 // child inherits it so parent process inspection/core dumps cannot expose it.
-                _ = unsetenv("DITTO_API_TOKEN")
+                ProcessExecutor.scrubEnvironmentSecret("DITTO_API_TOKEN")
                 signalForwarder.attachChild(pid: childPID)
 
                 exitCode = Self.waitAndReapChild(pid: childPID) {
@@ -1862,8 +1863,8 @@ enum CLIHandler {
         }
 
         // Scrub DITTO_API_TOKEN from process environment immediately after parsing
-        // so spawned child job processes can NEVER inherit the bearer secret.
-        _ = unsetenv("DITTO_API_TOKEN")
+        // so spawned child job processes and KERN_PROCARGS2 can NEVER recover the bearer secret.
+        ProcessExecutor.scrubEnvironmentSecret("DITTO_API_TOKEN")
 
         do {
             let daemon = try WorkerDaemon(config: command.toDaemonConfig())

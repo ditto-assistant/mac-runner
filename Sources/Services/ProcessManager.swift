@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Manages process lifecycle for GitHub Actions runners
@@ -73,8 +74,9 @@ class ProcessManager {
             RunnerLogs.pruneDiagnostics(runnerDirectory: workingDirectory, serviceUser: username)
 
             // The workspace is owned by the service user, so it creates the log and
-            // grants only the host user (via ACL) write access, so we can open it
-            // for the runner's output and append our own events.
+            // grants only the host user (via ACL) write access for appending host events.
+            // The runner itself redirects stdout/stderr inside the service user's shell so
+            // no host-opened writable file descriptor is ever handed across the privilege boundary.
             try ProcessExecutor.runOrThrow(
                 "/usr/bin/sudo",
                 arguments: UserIsolationService.sudoShellArguments(
@@ -85,26 +87,26 @@ class ProcessManager {
                 errorMessage: "Failed to create runner log"
             )
 
-            guard let logHandle = try? RunnerLogs.openForAppending(logFile) else {
-                throw RunnerError.startFailed
-            }
-
-            // Launch process as dedicated user with logging enabled
-            let proc: Process
+            // Launch process as dedicated user with logging opened directly under the service user's UID.
+            // Outer sudo/login-shell stderr (before the service user's shell installs its log redirect)
+            // is drained asynchronously into host diagnostics via a Pipe so launch failures stay visible
+            // without handing any host-opened writable file descriptor across the privilege boundary.
+            // Closing only the write end lets the readabilityHandler observe EOF and close the read end
+            // without racing against an active callback if launchAsUser throws.
+            let stderrPipe = Pipe()
+            Self.attachWrapperStderrDrain(pipe: stderrPipe, runnerId: id)
             do {
-                proc = try isolationService.launchAsUser(
+                defer { try? stderrPipe.fileHandleForWriting.close() }
+                process = try isolationService.launchAsUser(
                     username: username,
                     executable: executable,
                     currentDirectory: workingDirectory,
-                    standardOutput: logHandle,
-                    standardError: logHandle,
+                    standardOutput: FileHandle.nullDevice,
+                    standardError: stderrPipe,
                     enableGUI: enableGUI,
-                    openFileLimit: openFileLimit
+                    openFileLimit: openFileLimit,
+                    logFile: logFile
                 )
-                process = proc
-            } catch {
-                try? logHandle.close()
-                throw error
             }
         }
 
@@ -117,10 +119,67 @@ class ProcessManager {
 
     /// Shell command (run as the service user) that creates the runner log,
     /// readable by all but writable only by its owner and `writer`.
+    /// Removes any symlink, non-regular file, or foreign-owned legacy log (for example a
+    /// host-owned 0600 log left by an older version) before recreating it under the service user.
     static func serviceUserLogCommand(logFile: String, writer: String) -> String {
         let log = "'" + logFile.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let acl = "'" + "user:\(writer) allow write,append".replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return "touch \(log) && chmod 644 \(log) && chmod -N \(log) && chmod +a \(acl) \(log)"
+        let reconcile = "if [ -L \(log) ] || { [ -e \(log) ] && { [ ! -f \(log) ] || [ ! -O \(log) ]; }; }; then rm -f \(log); fi"
+        return "\(reconcile) && umask 077 && touch \(log) && chmod 644 \(log) && chmod -N \(log) && chmod +a \(acl) \(log)"
+    }
+
+    private final class WrapperStderrState: @unchecked Sendable {
+        private let lock = NSLock()
+        private let maxBytes: Int
+        private var loggedBytes = 0
+        private var truncationNoted = false
+
+        init(maxBytes: Int) {
+            self.maxBytes = maxBytes
+        }
+
+        func consume(_ chunk: Data) -> (emit: Data, noteTruncation: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            let remaining = max(0, maxBytes - loggedBytes)
+            let toEmit = remaining > 0 ? Data(chunk.prefix(remaining)) : Data()
+            loggedBytes += toEmit.count
+            let noteTruncation = chunk.count > remaining && !truncationNoted
+            if noteTruncation {
+                truncationNoted = true
+            }
+            return (toEmit, noteTruncation)
+        }
+    }
+
+    /// Asynchronously drains wrapper `stderr` from a dedicated-user `sudo` launch into host stderr
+    /// up to `maxDiagnosticBytes` while draining any remaining output to EOF so the child never blocks.
+    static func attachWrapperStderrDrain(
+        pipe: Pipe,
+        runnerId: UUID,
+        maxDiagnosticBytes: Int = 16 * 1024,
+        sink: @escaping @Sendable (String) -> Void = { line in
+            fputs(line, stderr)
+        }
+    ) {
+        let state = WrapperStderrState(maxBytes: maxDiagnosticBytes)
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                try? handle.close()
+                return
+            }
+            let (toEmit, shouldNoteTruncation) = state.consume(chunk)
+            if !toEmit.isEmpty {
+                let text = String(decoding: toEmit, as: UTF8.self)
+                sink("[Runner \(runnerId.uuidString)] launch stderr: \(text)")
+            }
+            if shouldNoteTruncation {
+                sink("[Runner \(runnerId.uuidString)] launch stderr: [output truncated]\n")
+            }
+        }
     }
 
     /// Stops a runner process by killing its entire process tree

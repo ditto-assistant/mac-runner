@@ -167,6 +167,164 @@ final class ServiceUserFileBoundaryTests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
+    func testHardLinkUnlinkRaceCannotBypassOwnerCheckOnAppendOrRead() throws {
+        let root = URL(fileURLWithPath: try XCTUnwrap(realpath(tempDir.path, nil).map { String(cString: $0) }))
+        let hostFile = root.appendingPathComponent("host-zshrc")
+        try "export SAFE=1\n".write(to: hostFile, atomically: true, encoding: .utf8)
+
+        let otherUID = getuid() &+ 1
+
+        // 1. Even if the planted hard link is unlinked between open() and fstat() so st_nlink drops
+        // back to 1, requiring st_uid == expectedOwnerUID rejects both openForAppending and openForReading.
+        let appendLink = root.appendingPathComponent("runner-append.log")
+        try FileManager.default.linkItem(at: hostFile, to: appendLink)
+        XCTAssertThrowsError(
+            try RunnerLogs.openForAppending(
+                appendLink.path,
+                inOtherHome: true,
+                expectedOwnerUID: otherUID,
+                willInspect: { _ = Darwin.unlink(appendLink.path) }
+            )
+        )
+        XCTAssertEqual(try String(contentsOf: hostFile, encoding: .utf8), "export SAFE=1\n")
+
+        let readLink = root.appendingPathComponent("runner-read.log")
+        try FileManager.default.linkItem(at: hostFile, to: readLink)
+        XCTAssertNil(
+            RunnerLogs.openForReading(
+                readLink.path,
+                inOtherHome: true,
+                expectedOwnerUID: otherUID,
+                willInspect: { _ = Darwin.unlink(readLink.path) }
+            )
+        )
+
+        // 2. When expectedOwnerUID is set, openForAppending omits O_CREAT so the host never creates
+        // a host-owned log file inside the service user's directory.
+        let missingLog = root.appendingPathComponent("missing.log")
+        XCTAssertThrowsError(
+            try RunnerLogs.openForAppending(missingLog.path, inOtherHome: true, expectedOwnerUID: getuid())
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingLog.path))
+
+        // 3. An existing regular file owned by the expected UID succeeds normally for both append and read.
+        let ownedLog = root.appendingPathComponent("owned.log")
+        try "hello\n".write(to: ownedLog, atomically: true, encoding: .utf8)
+        let appendHandle = try RunnerLogs.openForAppending(ownedLog.path, inOtherHome: true, expectedOwnerUID: getuid())
+        appendHandle.write(Data("world\n".utf8))
+        try appendHandle.close()
+        let readHandle = try XCTUnwrap(RunnerLogs.openForReading(ownedLog.path, inOtherHome: true, expectedOwnerUID: getuid()))
+        defer { try? readHandle.close() }
+        XCTAssertEqual(String(decoding: try readHandle.readToEnd() ?? Data(), as: UTF8.self), "hello\nworld\n")
+
+        // 4. Leading slashes collapse before service-user classification, unknown /Users/<nonexistent>/...
+        // paths fail closed, launchCommand creates new logs with 0600 without leaking umask 077 to jobs,
+        // and wrapper stderr diagnostics are drained safely without passing a writable file FD.
+        XCTAssertTrue(RunnerLogs.isInOtherHome("//Users/_macrunner/.mac-runner/runners/x/runner.log", home: "/Users/alice"))
+        XCTAssertTrue(RunnerLogs.isInOtherHome("///Users/_macrunner/.mac-runner/runners/x/runner.log", home: "/Users/alice"))
+        XCTAssertEqual(RunnerLogs.otherHomeUsername(for: "/Users/_macrunner/.mac-runner/runners/x/runner.log", home: "/Users/alice"), "_macrunner")
+        XCTAssertEqual(RunnerLogs.otherHomeUsername(for: "//Users/_macrunner/.mac-runner/runners/x/runner.log", home: "/Users/alice"), "_macrunner")
+        XCTAssertEqual(RunnerLogs.otherHomeUsername(for: "///Users/_macrunner/.mac-runner/runners/x/runner.log", home: "/Users/alice"), "_macrunner")
+        XCTAssertNil(RunnerLogs.otherHomeUsername(for: "/Users/alice/.mac-runner/runners/x/runner.log", home: "/Users/alice"))
+        XCTAssertNil(RunnerLogs.otherHomeUsername(for: "//Users/alice/.mac-runner/runners/x/runner.log", home: "/Users/alice"))
+        let nonexistent = "nonexistent_user_\(UUID().uuidString.prefix(6))"
+        XCTAssertThrowsError(try RunnerLogs.openForAppending("/Users/\(nonexistent)/runner.log"))
+        XCTAssertThrowsError(try RunnerLogs.openForAppending("//Users/\(nonexistent)/runner.log"))
+        XCTAssertNil(RunnerLogs.openForReading("/Users/\(nonexistent)/runner.log"))
+        XCTAssertNil(RunnerLogs.openForReading("//Users/\(nonexistent)/runner.log"))
+
+        let script = root.appendingPathComponent("emit-umask.sh")
+        try "#!/bin/sh\nread -r stdin_line || true\necho \"stdin=$stdin_line\"\necho \"umask=$(umask)\"\necho \"err-line\" >&2\n".write(to: script, atomically: true, encoding: .utf8)
+        XCTAssertEqual(Darwin.chmod(script.path, 0o700), 0)
+        let freshLog = root.appendingPathComponent("fresh-redirect.log")
+        let cmd = UserIsolationService.launchCommand(
+            directory: root.path,
+            executable: script.path,
+            enableGUI: false,
+            logFile: freshLog.path
+        )
+        let runResult = try ProcessExecutor.run("/bin/zsh", arguments: ["-c", "printf 'stdin-preserved\\n' | { umask 022 && \(cmd); }"])
+        XCTAssertTrue(runResult.succeeded, runResult.output)
+        let logAttrs = try FileManager.default.attributesOfItem(atPath: freshLog.path)
+        let perms = (logAttrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(perms, 0o600, "Freshly redirected dedicated-user log must not be world-readable")
+        let logText = try String(contentsOf: freshLog, encoding: .utf8)
+        XCTAssertTrue(logText.contains("stdin=stdin-preserved"), logText)
+        XCTAssertTrue(logText.contains("umask=0022") || logText.contains("umask=022"), logText)
+        XCTAssertTrue(logText.contains("err-line"), logText)
+
+        // Reconciling a symlink or FIFO replaces it cleanly without touching symlink targets,
+        // while preserving an existing owned regular log file.
+        let decoyTarget = root.appendingPathComponent("decoy-target.txt")
+        try "untouched\n".write(to: decoyTarget, atomically: true, encoding: .utf8)
+        let symlinkLog = root.appendingPathComponent("symlink-runner.log")
+        try FileManager.default.createSymbolicLink(at: symlinkLog, withDestinationURL: decoyTarget)
+        let svcCmd = ProcessManager.serviceUserLogCommand(logFile: symlinkLog.path, writer: NSUserName())
+        let svcResult = try ProcessExecutor.run("/bin/bash", arguments: ["-c", svcCmd])
+        XCTAssertTrue(svcResult.succeeded, svcResult.output)
+        XCTAssertEqual(try String(contentsOf: decoyTarget, encoding: .utf8), "untouched\n")
+        var st = stat()
+        XCTAssertEqual(lstat(symlinkLog.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFREG)
+
+        let existingLog = root.appendingPathComponent("existing-runner.log")
+        try "prior-line\n".write(to: existingLog, atomically: true, encoding: .utf8)
+        let appendCmd = UserIsolationService.launchCommand(
+            directory: root.path,
+            executable: script.path,
+            enableGUI: false,
+            logFile: existingLog.path
+        )
+        let appendResult = try ProcessExecutor.run("/bin/zsh", arguments: ["-c", appendCmd])
+        XCTAssertTrue(appendResult.succeeded, appendResult.output)
+        let appendedText = try String(contentsOf: existingLog, encoding: .utf8)
+        XCTAssertTrue(appendedText.contains("prior-line\n"), appendedText)
+        XCTAssertTrue(appendedText.contains("err-line"), appendedText)
+
+        // Even if a FIFO is present when sysopen runs (simulated by checking launchCommand uses
+        // O_NOFOLLOW | O_NONBLOCK sysopen + zstat fstat, and testing direct FIFO non-blocking open),
+        // opening never hangs waiting for a reader.
+        XCTAssertTrue(appendCmd.contains("sysopen -w -a -o creat,nofollow,nonblock"), appendCmd)
+        XCTAssertTrue(appendCmd.contains("zstat -H _mr_st -f $_mr_fd"), appendCmd)
+        let fifoLog = root.appendingPathComponent("raced-runner.fifo")
+        XCTAssertEqual(mkfifo(fifoLog.path, 0o600), 0)
+        let fifoProbe = try ProcessExecutor.run(
+            "/bin/zsh",
+            arguments: ["-c", "zmodload zsh/system && typeset -i fd && sysopen -w -a -o creat,nofollow,nonblock -m 600 -u fd -- '\(fifoLog.path)'"]
+        )
+        XCTAssertFalse(fifoProbe.succeeded, "Non-blocking sysopen on a FIFO must fail immediately without blocking")
+
+        final class DiagBuffer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = ""
+            func append(_ s: String) -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                value += s
+                return value
+            }
+            func snapshot() -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let diagPipe = Pipe()
+        let buffer = DiagBuffer()
+        let done = expectation(description: "wrapper stderr drained")
+        ProcessManager.attachWrapperStderrDrain(pipe: diagPipe, runnerId: UUID(), maxDiagnosticBytes: 16) { text in
+            if buffer.append(text).contains("[output truncated]") {
+                done.fulfill()
+            }
+        }
+        diagPipe.fileHandleForWriting.write(Data("sudo: permission denied\nextra bytes beyond cap\n".utf8))
+        try diagPipe.fileHandleForWriting.close()
+        wait(for: [done], timeout: 2.0)
+        let capturedDiag = buffer.snapshot()
+        XCTAssertTrue(capturedDiag.contains("sudo: permission"), capturedDiag)
+        XCTAssertTrue(capturedDiag.contains("[output truncated]"), capturedDiag)
+    }
+
     // MARK: - Helpers
 
     private var isolation: IsolationMode { .dedicatedUser(username: username) }

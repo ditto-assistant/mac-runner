@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Utility for executing shell processes with common patterns.
@@ -10,6 +11,47 @@ enum ProcessExecutor {
         "LC_ALL": "C",
         "LANG": "C"
     ]
+
+    @_silgen_name("_NSGetEnviron")
+    private static func _nsGetEnviron() -> UnsafeMutablePointer<UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?>
+
+    /// Overwrites the value bytes of `name` in the process's initial `environ` stack buffer
+    /// using `memset_s` before calling `unsetenv(name)` so Darwin XNU `KERN_PROCARGS2`
+    /// cannot recover plaintext secrets from the live process.
+    ///
+    /// Precondition: call early during single-threaded process startup before any `setenv`
+    /// call reallocates `name` onto the heap, so `environ` entries still point into the
+    /// initial `execve` `user_stack`.
+    static func scrubEnvironmentSecret(_ name: String) {
+        guard !name.isEmpty, !name.contains("=") else { return }
+        let prefix = Array((name + "=").utf8)
+        let prefixCount = prefix.count
+
+        if let envTable = _nsGetEnviron().pointee {
+            var idx = 0
+            while let entry = envTable[idx] {
+                let len = strlen(entry)
+                if len >= prefixCount {
+                    var matches = true
+                    for i in 0..<prefixCount {
+                        if UInt8(bitPattern: entry[i]) != prefix[i] {
+                            matches = false
+                            break
+                        }
+                    }
+                    if matches {
+                        let valueLen = len - prefixCount
+                        if valueLen > 0 {
+                            _ = memset_s(entry.advanced(by: prefixCount), valueLen, 0, valueLen)
+                        }
+                    }
+                }
+                idx += 1
+            }
+        }
+
+        _ = unsetenv(name)
+    }
 
     /// Returns a copy of `base` with dangerous dynamic-linker, shell-startup, and
     /// sidecar secret variables removed so child processes cannot be hijacked or leak secrets.
