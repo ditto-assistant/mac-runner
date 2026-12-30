@@ -7,10 +7,34 @@ import XCTest
 final class RelayTransportSecurityTests: XCTestCase {
     // MARK: - Transport
 
+    func testDefaultRelayAndControlPlaneEndpointsUseOwnedDittoCloudDomain() throws {
+        XCTAssertEqual(EgressTunnelConfig.defaultDittoRelayEndpoint, "egress.dittocloud.ai:443")
+        XCTAssertEqual(EgressTunnelConfig.defaultDittoRelay.endpoint, "egress.dittocloud.ai:443")
+        XCTAssertEqual(WorkerSandboxConfig.defaultEgressRelayEndpoint, "egress.dittocloud.ai:443")
+        XCTAssertEqual(WorkerSandboxConfig.defaultControlPlaneHost, "api.dittocloud.ai")
+        XCTAssertEqual(WorkerSandboxConfig.defaultControlPlaneEndpoint, "api.dittocloud.ai:443")
+        XCTAssertEqual(MockEgressRelayTransport().endpoint, "egress.dittocloud.ai:443")
+
+        let sandboxDefaults = WorkerSandboxConfig()
+        XCTAssertFalse(sandboxDefaults.egressRelayEndpoint.contains("ditto.network"))
+        XCTAssertFalse(sandboxDefaults.controlPlaneEndpoint.contains("ditto.network"))
+
+        let profile = try WorkerSandbox.generateSeatbeltProfile(config: sandboxDefaults)
+        XCTAssertFalse(profile.contains("ditto.network"))
+
+        let daemonBundle = try WorkerSandbox.generateDaemonBundle(config: sandboxDefaults)
+        XCTAssertTrue(daemonBundle.pfEgressRules.contains("egress.dittocloud.ai"))
+        XCTAssertTrue(daemonBundle.pfEgressRules.contains("api.dittocloud.ai"))
+        XCTAssertFalse(daemonBundle.pfEgressRules.contains("ditto.network"))
+        XCTAssertTrue(daemonBundle.launchDaemonPlist.contains("egress.dittocloud.ai:443"))
+        XCTAssertFalse(daemonBundle.launchDaemonPlist.contains("ditto.network"))
+        XCTAssertFalse(daemonBundle.seatbeltProfile.contains("ditto.network"))
+    }
+
     func testRelayWithoutASchemeNeverFallsBackToPlaintext() throws {
         let listener = try PlainListener()
         defer { listener.close() }
-        // Same form as the default relay endpoint, "egress.ditto.network:443".
+        // Same form as the default relay endpoint, "egress.dittocloud.ai:443".
         let client = DittoEgressRelayClient(endpoint: "127.0.0.1:\(listener.port)")
         XCTAssertThrowsError(try client.connect(timeoutSeconds: 2))
         XCTAssertFalse(client.isConnected)
@@ -19,7 +43,7 @@ final class RelayTransportSecurityTests: XCTestCase {
         XCTAssertNoThrow(try explicit.connect(timeoutSeconds: 2))
         explicit.disconnect()
 
-        for remote in ["tcp://egress.ditto.network:443", "tcp://192.0.2.1:443", "tcp://127.0.0.1.example.com:443"] {
+        for remote in ["tcp://egress.dittocloud.ai:443", "tcp://192.0.2.1:443", "tcp://127.0.0.1.example.com:443"] {
             XCTAssertThrowsError(try DittoEgressRelayClient(endpoint: remote).connect(timeoutSeconds: 1)) { error in
                 XCTAssertTrue(error.localizedDescription.contains("only allowed on loopback"), "\(remote): \(error)")
             }

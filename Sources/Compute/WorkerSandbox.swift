@@ -31,7 +31,8 @@ struct WorkerSandboxConfig: Codable, Sendable, Equatable {
     static let defaultServiceUser = "_dittocompute"
     static let defaultLeaseDataRoot = "/var/lib/ditto-compute/leases"
     static let defaultEgressRelayEndpoint = EgressTunnelConfig.defaultDittoRelayEndpoint
-    static let defaultControlPlaneEndpoint = "api.ditto.network:443"
+    static let defaultControlPlaneHost = "api.dittocloud.ai"
+    static let defaultControlPlaneEndpoint = "\(defaultControlPlaneHost):443"
     static let defaultDaemonLabel = "com.ditto.compute.worker"
     static let defaultBinaryPath = "/usr/local/bin/mac-runner"
     static let defaultProfilePath = "/Library/Application Support/DittoCompute/worker.sb"

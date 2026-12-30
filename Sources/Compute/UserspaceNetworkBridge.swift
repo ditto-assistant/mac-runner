@@ -1995,7 +1995,7 @@ final class MockEgressRelayTransport: EgressRelayTransport, @unchecked Sendable 
     private var sent: [Data] = []
     private var inboundQueue: [Data] = []
 
-    init(endpoint: String = "egress.ditto.network:443", isConnected: Bool = true) {
+    init(endpoint: String = EgressTunnelConfig.defaultDittoRelayEndpoint, isConnected: Bool = true) {
         self.endpoint = endpoint
         self.connected = isConnected
     }
