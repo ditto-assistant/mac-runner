@@ -210,7 +210,8 @@ class UserIsolationService {
         standardOutput: Any? = nil,
         standardError: Any? = nil,
         enableGUI: Bool = false,
-        openFileLimit: Int
+        openFileLimit: Int,
+        logFile: String? = nil
     ) throws -> Process {
         guard Self.isValidUsername(username) else {
             throw IsolationError.processLaunchFailed("Invalid service username '\(username)'")
@@ -221,7 +222,12 @@ class UserIsolationService {
 
         // Use -n (non-interactive) and zsh -l to source .zprofile for PATH/TMPDIR
         let command = ResourceLimits.shellCommand(
-            Self.launchCommand(directory: currentDirectory, executable: executable, enableGUI: enableGUI),
+            Self.launchCommand(
+                directory: currentDirectory,
+                executable: executable,
+                enableGUI: enableGUI,
+                logFile: logFile
+            ),
             openFileLimit: openFileLimit
         )
 
@@ -239,14 +245,29 @@ class UserIsolationService {
     }
 
     /// Shell command that starts the runner in its directory, stripping GUI
-    /// access from its environment when `enableGUI` is false.
-    static func launchCommand(directory: String, executable: String, enableGUI: Bool) -> String {
+    /// access from its environment when `enableGUI` is false, and optionally
+    /// appending stdout/stderr directly to `logFile` as the service user.
+    static func launchCommand(
+        directory: String,
+        executable: String,
+        enableGUI: Bool,
+        logFile: String? = nil
+    ) -> String {
         let escapedDir = directory.replacingOccurrences(of: "'", with: "'\\''")
         let escapedExec = executable.replacingOccurrences(of: "'", with: "'\\''")
         // `env` must wrap the executable itself, not `cd`, or the variables never reach the runner.
         let headlessEnv = enableGUI
             ? ""
             : "env -u DISPLAY -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE -u XDG_RUNTIME_DIR CI=true HEADLESS=true "
+        if let logFile {
+            let escapedLog = logFile.replacingOccurrences(of: "'", with: "'\\''")
+            // Reconcile any symlink, non-regular file, or foreign-owned legacy log, then open the log
+            // inside zsh using O_NOFOLLOW | O_NONBLOCK | O_CREAT | O_APPEND under umask 077 and
+            // verify the opened descriptor via fstat (regular file, owned by EUID, single link) before
+            // redirecting stdout/stderr so a raced FIFO or symlink can neither block nor hijack output.
+            let reconcile = "if [ -L '\(escapedLog)' ] || { [ -e '\(escapedLog)' ] && { [ ! -f '\(escapedLog)' ] || [ ! -O '\(escapedLog)' ]; }; }; then rm -f -- '\(escapedLog)'; fi"
+            return "cd '\(escapedDir)' && { zmodload zsh/system zsh/stat && _mr_umask=$(umask) && umask 077 && \(reconcile) && unset _mr_fd && sysopen -w -a -o creat,nofollow,nonblock -m 600 -u _mr_fd -- '\(escapedLog)' && (( _mr_fd > 2 )) && typeset -A _mr_st && zstat -H _mr_st -f $_mr_fd && (( (_mr_st[mode] & 0xF000) == 0x8000 && _mr_st[uid] == EUID && _mr_st[nlink] == 1 )) && exec 1>&$_mr_fd 2>&1 && exec {_mr_fd}>&- && umask \"$_mr_umask\"; } && \(headlessEnv)'\(escapedExec)'"
+        }
         return "cd '\(escapedDir)' && \(headlessEnv)'\(escapedExec)'"
     }
 

@@ -418,24 +418,67 @@ final class UserspacePacketFilter: @unchecked Sendable {
 
     // MARK: - Inbound
 
-    /// Whether a frame from the relay may reach the guest. Only ordinary IP traffic from public
+    private static let dhcpIPv4Ports: Set<UInt16> = [67, 68]
+    private static let dhcpIPv6Ports: Set<UInt16> = [546, 547]
+
+    private static func isBlockedInboundIPv4Destination(_ ip: UInt32) -> Bool {
+        if ip == 0xFFFF_FFFF { return true }                       // 255.255.255.255 broadcast
+        if (ip & 0xFF00_0000) == 0x0000_0000 { return true }       // 0.0.0.0/8 unspecified
+        if (ip & 0xFF00_0000) == 0x7F00_0000 { return true }       // 127.0.0.0/8 guest loopback
+        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true }       // 169.254.0.0/16 link-local
+        if (ip & 0xF000_0000) == 0xE000_0000 { return true }       // 224.0.0.0/4 multicast / mDNS
+        if (ip & 0xF000_0000) == 0xF000_0000 { return true }       // 240.0.0.0/4 reserved / broadcast
+        return false
+    }
+
+    private static func isBlockedInboundIPv6Destination(_ addr: [UInt8]) -> Bool {
+        guard addr.count == 16 else { return true }
+        if addr.allSatisfy({ $0 == 0 }) { return true }            // ::/128 unspecified
+        if addr[0] == 0xFF { return true }                         // ff00::/8 multicast
+        if addr[0..<15].allSatisfy({ $0 == 0 }) && addr[15] == 1 { return true } // ::1 loopback
+        if addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80 { return true } // fe80::/10 link-local
+        if addr[0] == 0xFE && (addr[1] & 0xC0) == 0xC0 { return true } // fec0::/10 deprecated site-local
+        // ::ffff:0:0/96 IPv4-mapped IPv6
+        if addr[0..<10].allSatisfy({ $0 == 0 }) && addr[10] == 0xFF && addr[11] == 0xFF {
+            let embedded = (UInt32(addr[12]) << 24) | (UInt32(addr[13]) << 16) | (UInt32(addr[14]) << 8) | UInt32(addr[15])
+            if isBlockedInboundIPv4Destination(embedded) { return true }
+        }
+        return false
+    }
+
+    /// Whether a frame from the relay may reach the guest. Only ordinary unicast IP traffic from public
     /// addresses may: nothing that could change the guest's routes, neighbors or DNS servers.
     func permitsInbound(_ frame: Data) -> Bool {
         let bytes = Array(frame)
         guard bytes.count >= 34 else { return false }
+        let dstMAC = Array(bytes[0..<6])
+        guard !Self.isBroadcastMAC(dstMAC), !Self.isMulticastMAC(dstMAC) else { return false }
         switch Self.readUInt16BE(bytes, at: 12) {
         case 0x0800:
             let source = Self.readUInt32BE(bytes, at: 26)
+            let destination = Self.readUInt32BE(bytes, at: 30)
             let l4 = 14 + Int(bytes[14] & 0x0F) * 4
             guard bytes[14] >> 4 == 4, l4 == 34 else { return false }
             // Later fragments carry no ports, so nothing could check them. Guests cannot send any either.
             guard Self.readUInt16BE(bytes, at: 20) & 0x3FFF == 0 else { return false }
             guard Self.classifyBlockedIPv4(source) == nil else { return false }
+            guard !Self.isBlockedInboundIPv4Destination(destination) else { return false }
             let payload = Int(Self.readUInt16BE(bytes, at: 16)) - 20
             guard payload <= bytes.count - l4 else { return false }
             switch bytes[23] {
-            case 6: return payload >= 20
-            case 17: return payload >= 8
+            case 6:
+                guard payload >= 20 else { return false }
+                let srcPort = Self.readUInt16BE(bytes, at: l4)
+                if Self.dnsPorts.contains(srcPort) && !allowedDNSIPv4.contains(source) { return false }
+                return true
+            case 17:
+                guard payload >= 8 else { return false }
+                let srcPort = Self.readUInt16BE(bytes, at: l4)
+                let dstPort = Self.readUInt16BE(bytes, at: l4 + 2)
+                if Self.dhcpIPv4Ports.contains(srcPort) || Self.dhcpIPv4Ports.contains(dstPort) { return false }
+                if Self.localDiscoveryUDPPorts.contains(srcPort) || Self.localDiscoveryUDPPorts.contains(dstPort) { return false }
+                if Self.dnsPorts.contains(srcPort) && !allowedDNSIPv4.contains(source) { return false }
+                return true
             // ICMP: echo reply, destination unreachable and time exceeded, but no redirect or router advertisement.
             case 1: return payload >= 8 && [0, 3, 11].contains(bytes[l4])
             // Tunnels such as IP-in-IP and GRE would hide the real source.
@@ -444,12 +487,26 @@ final class UserspacePacketFilter: @unchecked Sendable {
         case 0x86DD:
             guard bytes.count >= 54, bytes[14] >> 4 == 6 else { return false }
             let source = Array(bytes[22..<38])
+            let destination = Array(bytes[38..<54])
             guard Self.classifyBlockedIPv6(source) == nil else { return false }
+            guard !Self.isBlockedInboundIPv6Destination(destination) else { return false }
             let payload = Int(Self.readUInt16BE(bytes, at: 18))
             guard payload <= bytes.count - 54 else { return false }
+            let sourceData = Data(source)
             switch bytes[20] {
-            case 6: return payload >= 20
-            case 17: return payload >= 8
+            case 6:
+                guard payload >= 20 else { return false }
+                let srcPort = Self.readUInt16BE(bytes, at: 54)
+                if Self.dnsPorts.contains(srcPort) && !allowedDNSIPv6.contains(sourceData) { return false }
+                return true
+            case 17:
+                guard payload >= 8 else { return false }
+                let srcPort = Self.readUInt16BE(bytes, at: 54)
+                let dstPort = Self.readUInt16BE(bytes, at: 56)
+                if Self.dhcpIPv6Ports.contains(srcPort) || Self.dhcpIPv6Ports.contains(dstPort) { return false }
+                if Self.localDiscoveryUDPPorts.contains(srcPort) || Self.localDiscoveryUDPPorts.contains(dstPort) { return false }
+                if Self.dnsPorts.contains(srcPort) && !allowedDNSIPv6.contains(sourceData) { return false }
+                return true
             case 58: return payload >= 8 && [1, 2, 3, 4, 129].contains(bytes[54])
             default: return false
             }
@@ -1596,8 +1653,16 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             throw EgressRelayError.protocolError("Expected pong response from relay: \(detail)")
         }
 
+        let normalizedPongNodeId = response.nodeId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let pongNodeId = normalizedPongNodeId, pongNodeId != pinnedAuth.nodeId {
+            disconnect(ifMatching: current)
+            throw EgressRelayError.protocolError(
+                "Relay pong nodeId '\(pongNodeId)' does not match authenticated nodeId '\(pinnedAuth.nodeId)'"
+            )
+        }
+
         return EgressRelayPong(
-            nodeId: response.nodeId ?? pinnedAuth.nodeId,
+            nodeId: normalizedPongNodeId ?? pinnedAuth.nodeId,
             forwardedFrames: response.forwardedFrames ?? 0,
             droppedFrames: response.droppedFrames ?? 0,
             egressIp: response.egressIp

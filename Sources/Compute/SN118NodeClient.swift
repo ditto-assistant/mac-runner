@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 /// A heartbeat to the SN118 platform, signed by the node's attestation key.
 ///
@@ -56,15 +57,53 @@ actor SN118NodeClient {
     static let maxReplyBytes = 64 * 1024
     private static let maxSequence = (Int64(1) << 53) - 1
 
-    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    private final class ConnectionPolicy: NSObject, URLSessionTaskDelegate, Sendable {
+        private let trustAnchors: [SecCertificate]?
+
+        init(trustAnchors: [SecCertificate]?) { self.trustAnchors = trustAnchors }
+
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
             willPerformHTTPRedirection response: HTTPURLResponse,
             newRequest request: URLRequest,
-            completionHandler: @escaping (URLRequest?) -> Void
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
         ) {
             completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            evaluateChallenge(challenge, completionHandler: completionHandler)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            evaluateChallenge(challenge, completionHandler: completionHandler)
+        }
+
+        private func evaluateChallenge(
+            _ challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            guard let trustAnchors else {
+                completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let trust = challenge.protectionSpace.serverTrust,
+                  SystemTrust.evaluate(trust, onlyTrusting: trustAnchors) else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            completionHandler(.useCredential, URLCredential(trust: trust))
         }
     }
 
@@ -96,26 +135,45 @@ actor SN118NodeClient {
     private let baseURL: URL
     private let hotkey: String
     private let attestationService: HardwareAttestationService
+    private let allowPlaintextLoopback: Bool
+    private let connectionPolicy: ConnectionPolicy
     private let session: URLSession
     private var lastSequence: Int64 = 0
     private(set) var isRegistered = false
 
-    init(
-        baseURL: URL = SN118NodeClient.defaultBaseURL,
-        hotkey: String,
-        attestationService: HardwareAttestationService,
-        timeout: TimeInterval = 15
-    ) {
-        self.baseURL = baseURL
-        self.hotkey = hotkey
-        self.attestationService = attestationService
+    static func makeSessionConfiguration(timeout: TimeInterval, trustAnchors: [SecCertificate]?) -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.urlCache = nil
-        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv12
+        if trustAnchors != nil {
+            // In public_pool mode, ignore host-configured system proxies so an untrusted operator
+            // cannot redirect SN118 challenge/registration traffic through a local proxy.
+            configuration.connectionProxyDictionary = [:]
+        }
+        return configuration
+    }
+
+    init(
+        baseURL: URL = SN118NodeClient.defaultBaseURL,
+        hotkey: String,
+        attestationService: HardwareAttestationService,
+        timeout: TimeInterval = 15,
+        trustAnchors: [SecCertificate]? = nil,
+        allowPlaintextLoopback: Bool? = nil
+    ) {
+        self.baseURL = baseURL
+        self.hotkey = hotkey
+        self.attestationService = attestationService
+        self.allowPlaintextLoopback = allowPlaintextLoopback ?? (trustAnchors == nil)
+        let policy = ConnectionPolicy(trustAnchors: trustAnchors)
+        self.connectionPolicy = policy
+        let configuration = Self.makeSessionConfiguration(timeout: timeout, trustAnchors: trustAnchors)
+        session = URLSession(configuration: configuration, delegate: policy, delegateQueue: nil)
     }
 
     deinit {
@@ -137,6 +195,9 @@ actor SN118NodeClient {
         maxSlots: Int,
         attest: @Sendable (_ challenge: String) async throws -> AttestationReport
     ) async throws {
+        guard Self.isValidHotkey(hotkey) else {
+            throw WorkerDaemonError.driverError("SN118 hotkey must be a valid SS58 base58 address")
+        }
         let issued = try await post("challenge", ChallengeRequest(miner_hotkey: hotkey))
         let challenge = try JSONDecoder().decode(ChallengeResponse.self, from: issued).challenge
         guard Self.isValidChallenge(challenge) else {
@@ -178,6 +239,9 @@ actor SN118NodeClient {
         draining: Bool = false,
         now: Date = Date()
     ) throws -> SN118Heartbeat {
+        guard Self.isValidHotkey(hotkey) else {
+            throw WorkerDaemonError.driverError("SN118 hotkey must be a valid SS58 base58 address")
+        }
         let clock = Int64(min(max(now.timeIntervalSince1970 * 1000, 1), Double(Self.maxSequence)))
         lastSequence = min(max(lastSequence + 1, clock), Self.maxSequence)
         var beat = SN118Heartbeat(
@@ -194,8 +258,10 @@ actor SN118NodeClient {
 
     private func post(_ action: String, _ body: some Encodable) async throws -> Data {
         let path = "/api/v1/mac-compute/\(action)"
-        let isLoopback = baseURL.host == "127.0.0.1"
-        guard baseURL.scheme == "https" || (baseURL.scheme == "http" && isLoopback),
+        let scheme = baseURL.scheme?.lowercased()
+        let host = baseURL.host?.lowercased() ?? ""
+        let isLoopback = allowPlaintextLoopback && ["127.0.0.1", "::1", "[::1]", "localhost"].contains(host)
+        guard scheme == "https" || (scheme == "http" && isLoopback),
               let url = URL(string: path, relativeTo: baseURL) else {
             throw WorkerDaemonError.invalidBackendURL("SN118 address must use https")
         }
@@ -206,7 +272,7 @@ actor SN118NodeClient {
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         request.httpBody = try encoder.encode(body)
-        let (bytes, response) = try await session.bytes(for: request)
+        let (bytes, response) = try await session.bytes(for: request, delegate: connectionPolicy)
         var data = Data()
         for try await byte in bytes {
             guard data.count < Self.maxReplyBytes else {

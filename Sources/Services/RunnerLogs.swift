@@ -78,11 +78,38 @@ enum RunnerLogs {
 
     // MARK: - Opening
 
+    private static func normalizedPOSIXPath(_ path: String) -> String {
+        var standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        while standardized.hasPrefix("//") {
+            standardized.removeFirst()
+        }
+        return standardized
+    }
+
     /// Whether `path` is in the home of a user other than this one, which here means the service user.
     static func isInOtherHome(_ path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> Bool {
         // File names ignore case on most Macs, and two users never have homes that differ only in case.
-        let path = path.lowercased()
-        return path.hasPrefix("/users/") && !path.hasPrefix(home.lowercased() + "/")
+        let normalizedPath = normalizedPOSIXPath(path).lowercased()
+        let normalizedHome = normalizedPOSIXPath(home).lowercased()
+        return normalizedPath.hasPrefix("/users/") && !normalizedPath.hasPrefix(normalizedHome + "/")
+    }
+
+    /// The username owning the `/Users/<username>/...` path when `isInOtherHome` is true.
+    static func otherHomeUsername(for path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String? {
+        guard isInOtherHome(path, home: home) else { return nil }
+        let normalized = normalizedPOSIXPath(path)
+        let remainder = normalized.dropFirst("/Users/".count)
+        let username = String(remainder.prefix { $0 != "/" })
+        return UserIsolationService.isValidUsername(username) ? username : nil
+    }
+
+    /// Resolves the expected UID for a file inside another user's home directory.
+    static func expectedOwnerUID(for path: String, home: String = FileManager.default.homeDirectoryForCurrentUser.path) -> uid_t? {
+        guard let username = otherHomeUsername(for: path, home: home),
+              let pw = getpwnam(username) else {
+            return nil
+        }
+        return pw.pointee.pw_uid
     }
 
     /// CI jobs control every folder above a service user's log, so no part of that path may be a link.
@@ -94,18 +121,44 @@ enum RunnerLogs {
     // MARK: - Writing
 
     /// Open (creating if needed) a log for appending without truncating it.
-    /// Uses `O_NOFOLLOW | O_CLOEXEC` and `0o600` permissions to block symlink overwrite attacks
-    /// and prevent world-readable runner logs.
-    static func openForAppending(_ path: String, inOtherHome: Bool? = nil) throws -> FileHandle {
+    /// Uses `O_NOFOLLOW` (or `O_NOFOLLOW_ANY` in another user's home) and `0o600` permissions to
+    /// block symlink overwrite attacks and prevent world-readable runner logs. When opening a log
+    /// inside a service user's home, omits `O_CREAT` and requires `st_uid == expectedOwnerUID` so
+    /// an `open()` -> `unlink()` -> `fstat(st_nlink == 1)` hard-link race cannot target a host file.
+    static func openForAppending(
+        _ path: String,
+        inOtherHome: Bool? = nil,
+        expectedOwnerUID: uid_t? = nil,
+        willInspect: () -> Void = {}
+    ) throws -> FileHandle {
+        let requiredUID: uid_t?
+        if let expectedOwnerUID {
+            requiredUID = expectedOwnerUID
+        } else if inOtherHome != false && isInOtherHome(path) {
+            guard let resolvedUID = Self.expectedOwnerUID(for: path) else {
+                throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
+            }
+            requiredUID = resolvedUID
+        } else {
+            requiredUID = nil
+        }
+
         // Non-blocking, because opening a named pipe would otherwise wait for a reader.
-        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | noFollowFlag(path, inOtherHome)
+        // Omit O_CREAT when opening a service user's log so the host never creates a host-owned file there.
+        let createFlag: Int32 = requiredUID == nil ? O_CREAT : 0
+        let flags = O_WRONLY | O_APPEND | createFlag | O_NONBLOCK | O_CLOEXEC | noFollowFlag(path, inOtherHome)
         let fd = open(path, flags, 0o600)
         guard fd >= 0 else {
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
-        // CI jobs can hard-link another of the host user's files here, and appending would corrupt it.
+        willInspect()
+        // CI jobs can hard-link another of the host user's files here and unlink the name before fstat;
+        // checking st_uid alongside st_nlink == 1 closes that race with zero timing window.
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1,
+              requiredUID == nil || info.st_uid == requiredUID else {
             close(fd)
             throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: path])
         }
@@ -116,13 +169,33 @@ enum RunnerLogs {
 
     // MARK: - Reading
 
-    /// Opens a log only if it is a regular file. CI jobs can replace their logs, and a link would show
-    /// another file's contents while a named pipe would block the app until someone wrote to it.
-    static func openForReading(_ path: String, inOtherHome: Bool? = nil) -> FileHandle? {
+    /// Opens a log only if it is a regular file owned by the expected user. CI jobs can replace
+    /// their logs, and a link would show another file's contents while a named pipe would block
+    /// the app until someone wrote to it.
+    static func openForReading(
+        _ path: String,
+        inOtherHome: Bool? = nil,
+        expectedOwnerUID: uid_t? = nil,
+        willInspect: () -> Void = {}
+    ) -> FileHandle? {
+        let requiredUID: uid_t?
+        if let expectedOwnerUID {
+            requiredUID = expectedOwnerUID
+        } else if inOtherHome != false && isInOtherHome(path) {
+            guard let resolvedUID = Self.expectedOwnerUID(for: path) else { return nil }
+            requiredUID = resolvedUID
+        } else {
+            requiredUID = nil
+        }
+
         let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | noFollowFlag(path, inOtherHome))
         guard fd >= 0 else { return nil }
+        willInspect()
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+        guard fstat(fd, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1,
+              requiredUID == nil || info.st_uid == requiredUID else {
             close(fd)
             return nil
         }

@@ -1843,7 +1843,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             "(deny default)",
             "(allow process-fork)",
             "(allow signal (target self))",
-            "(allow sysctl-read)",
+            WorkerSandbox.safeSysctlReadRules.joined(separator: "\n"),
             "(allow process-info-pidinfo (target self))",
             "(allow process-info-setcontrol (target self))",
             "(allow mach-lookup",
@@ -1854,7 +1854,7 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             "    (global-name \"com.apple.lsd.mapdb\")",
             "    (global-name \"com.apple.system.opendirectoryd.libinfo\")",
             ")",
-            "(allow ipc-posix-shm-read-data)",
+            "(allow ipc-posix-shm-read-data (ipc-posix-name \"apple.shm.notification_center\"))",
             "(allow process-exec",
             "    (subpath \"/bin\")",
             "    (subpath \"/usr/bin\")",
@@ -2337,8 +2337,24 @@ actor WorkerDaemon {
         )
 
         let identity = self.attestationService
-        self.sn118 = config.sn118Hotkey.map {
-            SN118NodeClient(baseURL: config.sn118BaseURL, hotkey: $0, attestationService: identity)
+        if let sn118Hotkey = config.sn118Hotkey {
+            guard SN118NodeClient.isValidHotkey(sn118Hotkey) else {
+                throw WorkerDaemonError.driverError("SN118 hotkey must be a valid SS58 base58 address")
+            }
+            guard Self.isAllowedBackend(config.sn118BaseURL, accessPolicy: config.accessPolicy) else {
+                throw WorkerDaemonError.invalidBackendURL(
+                    "'\(config.sn118BaseURL.absoluteString)' must use https (http only on loopback, and never with public_pool)"
+                )
+            }
+            self.sn118 = SN118NodeClient(
+                baseURL: config.sn118BaseURL,
+                hotkey: sn118Hotkey,
+                attestationService: identity,
+                trustAnchors: publicPoolRoots,
+                allowPlaintextLoopback: config.accessPolicy == .ownerOnly
+            )
+        } else {
+            self.sn118 = nil
         }
 
         if let caPath = config.relayTLSCACertPath {
@@ -2937,8 +2953,18 @@ actor WorkerDaemon {
                 sessionToken: session.sessionToken,
                 timeoutSeconds: config.relayTimeoutSeconds
             )
+            guard authResult.nodeId == nodeId else {
+                throw EgressRelayError.authenticationFailed(
+                    "Relay authenticated nodeId '\(authResult.nodeId)' instead of expected '\(nodeId)'"
+                )
+            }
             let pingStart = ContinuousClock.now
             pong = try client.ping(timeoutSeconds: config.relayTimeoutSeconds)
+            guard pong.nodeId == nodeId else {
+                throw EgressRelayError.protocolError(
+                    "Relay pong nodeId '\(pong.nodeId)' instead of expected '\(nodeId)'"
+                )
+            }
             let pingElapsed = pingStart.duration(to: ContinuousClock.now)
             rttMs = max(
                 1,

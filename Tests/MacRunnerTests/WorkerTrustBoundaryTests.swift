@@ -264,6 +264,12 @@ final class WorkerTrustBoundaryTests: XCTestCase {
         packet[6] = next
         packet.replaceSubrange(8..<(8 + prefix.count), with: prefix)
         packet[23] = 1
+        // Guest unicast destination 2001:db8::10
+        packet[24] = 0x20
+        packet[25] = 0x01
+        packet[26] = 0x0D
+        packet[27] = 0xB8
+        packet[39] = 0x10
         packet[40] = l4
         return ethernet(0x86DD, packet)
     }
