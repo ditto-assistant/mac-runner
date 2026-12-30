@@ -105,7 +105,7 @@ struct EgressTunnelConfig: Codable, Sendable, Equatable {
         case configPath = "config-path"
     }
 
-    static let defaultDittoRelayEndpoint = "egress.ditto.network:443"
+    static let defaultDittoRelayEndpoint = "egress.dittocloud.ai:443"
 
     /// Default mandatory Ditto Egress Relay configuration for self-hostable multi-tenant & Tier 2 VMs.
     static let defaultDittoRelay = EgressTunnelConfig(

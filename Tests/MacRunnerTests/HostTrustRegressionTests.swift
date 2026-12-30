@@ -481,7 +481,7 @@ final class HostTrustRegressionTests: XCTestCase {
     private func makeDaemon(driver: WorkerDriverMode) throws -> WorkerDaemon {
         try WorkerDaemon(
             config: WorkerDaemonConfig(
-                backendURL: URL(string: "https://api.ditto.network")!,
+                backendURL: URL(string: "https://api.dittocloud.ai")!,
                 apiToken: "ditto_posture_token",
                 driver: driver,
                 leaseRoot: tempDir.appendingPathComponent("leases-\(driver)").path,

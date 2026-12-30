@@ -991,7 +991,7 @@ struct WorkerCommand: Equatable {
 
     /// Extracts `host:port` for the Seatbelt control-plane socket rule from `backendURL`.
     func controlPlaneEndpoint() -> String {
-        let host = backendURL.host ?? "api.ditto.network"
+        let host = backendURL.host ?? WorkerSandboxConfig.defaultControlPlaneHost
         let defaultPort = backendURL.scheme?.lowercased() == "http" ? 80 : 443
         let port = backendURL.port ?? defaultPort
         let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host

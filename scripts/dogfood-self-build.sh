@@ -70,7 +70,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 echo "[1/6] Verifying fail-closed safety guard: public_pool MUST reject --enable-desktop..."
 if DITTO_API_TOKEN="dogfood-check-token" "$BIN_PATH" worker \
-    --backend-url https://api.ditto.network \
+    --backend-url https://api.dittocloud.ai \
     --access-policy public_pool \
     --egress-policy ditto_relay \
     --enable-desktop \

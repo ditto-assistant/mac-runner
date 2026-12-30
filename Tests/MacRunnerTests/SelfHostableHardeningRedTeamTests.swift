@@ -211,7 +211,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
     // MARK: - GATE 1: Userspace Packet Filter, Fail-Closed Relay & EgressPolicy Red-Team Tests
 
     func testGate1RedTeamDropsAllForbiddenLANLoopbackMetadataMulticastAndAbuseFrames() throws {
-        let relay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let relay = MockEgressRelayTransport(endpoint: "egress.dittocloud.ai:443", isConnected: true)
         let bridge = try UserspaceNetworkBridge(
             config: UserspaceNetworkBridgeConfig(allowedRelayDNSServers: ["1.1.1.1"], maxICMPEchoPerSecond: 2),
             relay: relay
@@ -283,7 +283,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         let httpsFrame = buildIPv4TCPFrame(dstIP: "1.1.1.1", dstPort: 443)
 
         // 1. Live relay over real AF_UNIX SOCK_DGRAM socketpair
-        let relay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let relay = MockEgressRelayTransport(endpoint: "egress.dittocloud.ai:443", isConnected: true)
         let bridge = try UserspaceNetworkBridge(relay: relay)
         try bridge.start()
         defer { bridge.stop() }
@@ -464,8 +464,8 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         let sandboxConfig = WorkerSandboxConfig(
             leaseDataRoot: scopedLeaseRoot.path,
             serviceUser: "_dittocompute",
-            egressRelayEndpoint: "egress.ditto.network:443",
-            controlPlaneEndpoint: "api.ditto.network:443",
+            egressRelayEndpoint: "egress.dittocloud.ai:443",
+            controlPlaneEndpoint: "api.dittocloud.ai:443",
             workerBinaryPath: "/bin/sh",
             allowLoopbackIPC: false
         )
@@ -550,7 +550,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         let sbCmd = try SandboxProfileCommand.parse([
             "--lease-root", "/var/lib/ditto-compute/leases",
             "--user", "_dittocompute",
-            "--egress-relay", "egress.ditto.network:443"
+            "--egress-relay", "egress.dittocloud.ai:443"
         ]).get()
         XCTAssertEqual(sbCmd.serviceUser, "_dittocompute")
 
@@ -934,7 +934,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         )
 
         // 2. UserspaceNetworkBridge delivers inbound relay frames back to the guest socketpair
-        let relay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let relay = MockEgressRelayTransport(endpoint: "egress.dittocloud.ai:443", isConnected: true)
         let bridge = try UserspaceNetworkBridge(
             config: UserspaceNetworkBridgeConfig(egressPolicy: .dittoRelay),
             relay: relay
@@ -1212,7 +1212,7 @@ final class SelfHostableHardeningRedTeamTests: XCTestCase {
         _ = serverGroup.wait(timeout: .now() + 2.0)
 
         // 2. deliverInboundRelayFrame must not increment inboundFrames when the guest socket fails
-        let mockRelay = MockEgressRelayTransport(endpoint: "egress.ditto.network:443", isConnected: true)
+        let mockRelay = MockEgressRelayTransport(endpoint: "egress.dittocloud.ai:443", isConnected: true)
         let bridge = try UserspaceNetworkBridge(
             config: UserspaceNetworkBridgeConfig(egressPolicy: .dittoRelay),
             relay: mockRelay

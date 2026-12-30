@@ -116,12 +116,12 @@ final class WorkerDaemonTests: XCTestCase {
     }
 
     func testRelayEndpointNormalization() throws {
-        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.ditto.network:443/"), "egress.ditto.network:443")
+        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tls://egress.dittocloud.ai:443/"), "egress.dittocloud.ai:443")
         XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("tcp://127.0.0.1:443"), "127.0.0.1:443")
-        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("egress.ditto.network:8443"), "egress.ditto.network:8443")
-        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("tls://egress.ditto.network:443/").scheme, .tls)
+        XCTAssertEqual(try DittoEgressRelayClient.normalizeEndpoint("egress.dittocloud.ai:8443"), "egress.dittocloud.ai:8443")
+        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("tls://egress.dittocloud.ai:443/").scheme, .tls)
         XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("tcp://127.0.0.1:443").scheme, .tcp)
-        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("egress.ditto.network:8443").scheme, .implicit)
+        XCTAssertEqual(try DittoEgressRelayClient.parseEndpoint("egress.dittocloud.ai:8443").scheme, .implicit)
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("http://bad-scheme.example:443"))
         XCTAssertThrowsError(try DittoEgressRelayClient.normalizeEndpoint("not-an-endpoint"))
     }
@@ -181,10 +181,10 @@ final class WorkerDaemonTests: XCTestCase {
 
         // Defaults: owner_only + ditto_relay + virtualization
         let parsed = try WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network"
+            "--backend-url", "https://api.dittocloud.ai"
         ], environment: env).get()
 
-        XCTAssertEqual(parsed.backendURL.absoluteString, "https://api.ditto.network")
+        XCTAssertEqual(parsed.backendURL.absoluteString, "https://api.dittocloud.ai")
         XCTAssertEqual(parsed.accessPolicy, .ownerOnly)
         XCTAssertEqual(parsed.egressPolicy, .dittoRelay)
         XCTAssertEqual(parsed.driver, .virtualization)
@@ -202,7 +202,7 @@ final class WorkerDaemonTests: XCTestCase {
         XCTAssertNil(daemonCfg.operatorConsent, "Consent must NOT be fabricated unless --accept-compute-risks is explicitly passed")
 
         let consented = try WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--accept-compute-risks"
         ], environment: env).get()
         XCTAssertTrue(consented.acceptComputeRisks)
@@ -210,7 +210,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // Fail-closed reject direct_residential egress policy
         let directRes = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--egress-policy", "direct_residential"
         ], environment: env)
         if case .success = directRes {
@@ -220,7 +220,7 @@ final class WorkerDaemonTests: XCTestCase {
         // Reject secret via CLI flags (--bearer-token, --token, --api-token)
         for forbiddenFlag in ["--bearer-token", "--token", "--api-token", "--auth-token", "--secret"] {
             let flagRes = WorkerCommand.parse([
-                "--backend-url", "https://api.ditto.network",
+                "--backend-url", "https://api.dittocloud.ai",
                 forbiddenFlag, "leaked-on-argv"
             ], environment: env)
             if case .success = flagRes {
@@ -230,7 +230,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // Reject missing DITTO_API_TOKEN env var
         let missingTokenRes = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network"
+            "--backend-url", "https://api.dittocloud.ai"
         ], environment: [:])
         if case .success = missingTokenRes {
             XCTFail("Expected missing DITTO_API_TOKEN to fail")
@@ -238,7 +238,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // Reject non-loopback plain http://
         let remoteHTTPRes = WorkerCommand.parse([
-            "--backend-url", "http://api.ditto.network"
+            "--backend-url", "http://api.dittocloud.ai"
         ], environment: env)
         if case .success = remoteHTTPRes {
             XCTFail("Expected non-loopback plain http:// backend URL to fail")
@@ -274,7 +274,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // Reject invalid access-policy
         let badAccess = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--access-policy", "everyone"
         ], environment: env)
         if case .success = badAccess {
@@ -2231,7 +2231,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // 1. --access-policy public_pool MUST reject --sandbox-profile
         let customProfileRes = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--access-policy", "public_pool",
             "--sandbox",
             "--sandbox-profile", fakeProfile.path,
@@ -2244,7 +2244,7 @@ final class WorkerDaemonTests: XCTestCase {
         // 2. --access-policy public_pool MUST reject --relay-ca-cert
         let caPath = try TestTLSFixture.shared().certPath
         let customCARes = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--access-policy", "public_pool",
             "--relay-ca-cert", caPath,
             "--accept-compute-risks"
@@ -2255,7 +2255,7 @@ final class WorkerDaemonTests: XCTestCase {
 
         // 3. owner_only still allows --sandbox-profile and --relay-ca-cert for operator testing
         let ownerRes = try WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--access-policy", "owner_only",
             "--sandbox",
             "--sandbox-profile", fakeProfile.path,
@@ -2268,7 +2268,7 @@ final class WorkerDaemonTests: XCTestCase {
         // 4. WorkerDaemonConfig defense-in-depth also rejects relayTLSCACertPath under public_pool
         let leaseRoot = tempDir.appendingPathComponent("public-pool-ca-leases", isDirectory: true)
         let badDaemonConfig = WorkerDaemonConfig(
-            backendURL: URL(string: "https://api.ditto.network")!,
+            backendURL: URL(string: "https://api.dittocloud.ai")!,
             apiToken: "ditto_public_pool_token",
             accessPolicy: .publicPool,
             driver: .sandboxedWorkspace,

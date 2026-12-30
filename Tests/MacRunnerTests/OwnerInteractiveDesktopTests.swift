@@ -109,7 +109,7 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
 
         // 1. CLI `mac-runner worker --access-policy public_pool --enable-desktop` MUST fail-closed
         let cliResult = WorkerCommand.parse([
-            "--backend-url", "https://api.ditto.network",
+            "--backend-url", "https://api.dittocloud.ai",
             "--access-policy", "public_pool",
             "--enable-desktop",
             "--accept-compute-risks"
@@ -159,7 +159,7 @@ final class OwnerInteractiveDesktopTests: XCTestCase {
         // 4. WorkerDaemon refuses to initialize with public_pool + enableDesktop=true
         let leaseRoot = tempDir.appendingPathComponent("rt-leases", isDirectory: true)
         let badDaemonConfig = WorkerDaemonConfig(
-            backendURL: URL(string: "https://api.ditto.network")!,
+            backendURL: URL(string: "https://api.dittocloud.ai")!,
             apiToken: "ditto_redteam_token_1234567890",
             accessPolicy: .publicPool,
             egressPolicy: .dittoRelay,

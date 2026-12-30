@@ -173,14 +173,14 @@ final class WorkerIsolationRegressionTests: XCTestCase {
 
     func testPublicPoolRequiresVirtualizationDriver() throws {
         let env = ["DITTO_API_TOKEN": "ditto_public_pool_driver_token"]
-        let base = ["--backend-url", "https://api.ditto.network", "--access-policy", "public_pool", "--accept-compute-risks"]
+        let base = ["--backend-url", "https://api.dittocloud.ai", "--access-policy", "public_pool", "--accept-compute-risks"]
         if case .success = WorkerCommand.parse(base + ["--driver", "sandboxed-workspace"], environment: env) {
             XCTFail("public_pool must not accept --driver sandboxed-workspace")
         }
         XCTAssertNoThrow(try WorkerCommand.parse(base + ["--driver", "virtualization"], environment: env).get())
 
         let config = WorkerDaemonConfig(
-            backendURL: URL(string: "https://api.ditto.network")!,
+            backendURL: URL(string: "https://api.dittocloud.ai")!,
             apiToken: "ditto_public_pool_driver_token",
             accessPolicy: .publicPool,
             driver: .sandboxedWorkspace,
