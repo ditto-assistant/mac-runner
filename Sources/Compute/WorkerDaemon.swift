@@ -470,11 +470,29 @@ private final class BackendConnectionPolicy: NSObject, URLSessionTaskDelegate, S
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        guard let trustAnchors, let trust = challenge.protectionSpace.serverTrust else {
+        evaluateChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        evaluateChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func evaluateChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard let trustAnchors else {
             completionHandler(.performDefaultHandling, nil)
             return
         }
-        guard SystemTrust.evaluate(trust, onlyTrusting: trustAnchors) else {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust,
+              SystemTrust.evaluate(trust, onlyTrusting: trustAnchors) else {
             completionHandler(.cancelAuthenticationChallenge, nil)
             return
         }
@@ -514,7 +532,8 @@ enum SystemTrust {
     }
 
     static func evaluate(_ trust: SecTrust, onlyTrusting anchors: [SecCertificate]) -> Bool {
-        SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess &&
+        guard !anchors.isEmpty else { return false }
+        return SecTrustSetAnchorCertificates(trust, anchors as CFArray) == errSecSuccess &&
             SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess &&
             SecTrustEvaluateWithError(trust, nil)
     }
@@ -523,11 +542,34 @@ enum SystemTrust {
 /// Authenticated HTTP client for Ditto `/api/v5/mac-compute/*` control-plane endpoints.
 /// Uses an ephemeral `URLSession` (zero disk caches/cookies) and never logs bearer tokens.
 final class MacComputeBackendClient: @unchecked Sendable {
+    static let maxResponseBytes = 16 * 1024 * 1024
+
     let baseURL: URL
     private let apiToken: String
+    private let connectionPolicy: BackendConnectionPolicy
     private let session: URLSession
     private let completeMaxRetries: Int
     private let completeRetryBaseDelayNs: UInt64
+
+    static func makeSessionConfiguration(
+        requestTimeoutSeconds: TimeInterval,
+        trustAnchors: [SecCertificate]?
+    ) -> URLSessionConfiguration {
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.timeoutIntervalForRequest = requestTimeoutSeconds
+        sessionConfig.timeoutIntervalForResource = max(60, requestTimeoutSeconds * 2)
+        sessionConfig.httpCookieAcceptPolicy = .never
+        sessionConfig.httpShouldSetCookies = false
+        sessionConfig.urlCache = nil
+        sessionConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        sessionConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+        if trustAnchors != nil {
+            // In public_pool mode, ignore host-configured system proxies so an untrusted operator
+            // cannot divert Ditto control-plane traffic through a local proxy.
+            sessionConfig.connectionProxyDictionary = [:]
+        }
+        return sessionConfig
+    }
 
     init(
         baseURL: URL,
@@ -541,17 +583,15 @@ final class MacComputeBackendClient: @unchecked Sendable {
         self.apiToken = apiToken
         self.completeMaxRetries = max(0, completeMaxRetries)
         self.completeRetryBaseDelayNs = max(1_000_000, completeRetryBaseDelayNs)
-        let sessionConfig = URLSessionConfiguration.ephemeral
-        sessionConfig.timeoutIntervalForRequest = requestTimeoutSeconds
-        sessionConfig.timeoutIntervalForResource = max(60, requestTimeoutSeconds * 2)
-        sessionConfig.httpCookieAcceptPolicy = .never
-        sessionConfig.httpShouldSetCookies = false
-        sessionConfig.urlCache = nil
-        sessionConfig.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        sessionConfig.tlsMinimumSupportedProtocolVersion = .TLSv12
+        let policy = BackendConnectionPolicy(trustAnchors: trustAnchors)
+        self.connectionPolicy = policy
+        let sessionConfig = Self.makeSessionConfiguration(
+            requestTimeoutSeconds: requestTimeoutSeconds,
+            trustAnchors: trustAnchors
+        )
         self.session = URLSession(
             configuration: sessionConfig,
-            delegate: BackendConnectionPolicy(trustAnchors: trustAnchors),
+            delegate: policy,
             delegateQueue: nil
         )
     }
@@ -709,9 +749,31 @@ final class MacComputeBackendClient: @unchecked Sendable {
         encoder.dateEncodingStrategy = .iso8601
         request.httpBody = try encoder.encode(body)
 
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request, delegate: connectionPolicy)
         guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
             throw WorkerDaemonError.httpError(statusCode: 0, path: path, message: "Non-HTTP response")
+        }
+        if http.expectedContentLength > Int64(Self.maxResponseBytes) {
+            bytes.task.cancel()
+            throw WorkerDaemonError.decodingError(
+                path: path,
+                detail: "Backend response exceeded maximum allowed size (\(Self.maxResponseBytes) bytes)"
+            )
+        }
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(min(Int(http.expectedContentLength), 65_536))
+        }
+        for try await byte in bytes {
+            guard data.count < Self.maxResponseBytes else {
+                bytes.task.cancel()
+                throw WorkerDaemonError.decodingError(
+                    path: path,
+                    detail: "Backend response exceeded maximum allowed size (\(Self.maxResponseBytes) bytes)"
+                )
+            }
+            data.append(byte)
         }
         guard (200...299).contains(http.statusCode) else {
             let bodyText = String(data: data.prefix(1024), encoding: .utf8)?
@@ -1010,14 +1072,84 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     }
 
     private func ensureLeaseDirectories(for leaseId: String) throws -> (base: String, work: String, tmp: String) {
-        let base = try leaseBaseDirectory(for: leaseId)
-        let work = try leaseWorkDirectory(for: leaseId)
-        let tmp = try leaseTempDirectory(for: leaseId)
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.createDirectory(atPath: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.createDirectory(atPath: tmp, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let safeID = try Self.validateLeaseID(leaseId)
+        let base = try leaseBaseDirectory(for: safeID)
+        let work = try leaseWorkDirectory(for: safeID)
+        let tmp = try leaseTempDirectory(for: safeID)
+
+        let rootFD = Darwin.open(canonicalLeaseRootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to open lease root directory (errno \(errno))")
+        }
+        defer { Darwin.close(rootFD) }
+
+        func ensurePinnedDirectory(in parentFD: Int32, name: String) throws -> Int32 {
+            if Darwin.mkdirat(parentFD, name, 0o700) != 0 && errno != EEXIST {
+                let err = errno
+                throw WorkerDaemonError.driverError(
+                    "Failed to create lease directory '\(name)' (errno \(err))"
+                )
+            }
+            let fd = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else {
+                let err = errno
+                if err == ELOOP || err == ENOTDIR {
+                    throw WorkerDaemonError.workspaceJailViolation(
+                        "Lease workspace component '\(name)' is not a real directory"
+                    )
+                }
+                throw WorkerDaemonError.driverError(
+                    "Failed to open lease directory '\(name)' (errno \(err))"
+                )
+            }
+            _ = Darwin.fchmod(fd, 0o700)
+            return fd
+        }
+
+        let baseFD = try ensurePinnedDirectory(in: rootFD, name: safeID)
+        defer { Darwin.close(baseFD) }
+
+        let workFD = try ensurePinnedDirectory(in: baseFD, name: "work")
+        Darwin.close(workFD)
+
+        let tmpFD = try ensurePinnedDirectory(in: baseFD, name: "tmp")
+        Darwin.close(tmpFD)
+
         return (base, work, tmp)
+    }
+
+    /// Fails closed if `<leaseRoot>/<leaseId>` or `<leaseRoot>/<leaseId>/work` already exists
+    /// as a symlink or non-directory, preventing a planted `work` symlink from hijacking jail checks.
+    private func verifyPinnedLeaseWorkDirectoriesIfPresent(safeLeaseID: String) throws {
+        let rootFD = Darwin.open(canonicalLeaseRootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to open lease root directory (errno \(errno))")
+        }
+        var currentFD = rootFD
+        defer {
+            if currentFD >= 0 {
+                Darwin.close(currentFD)
+            }
+        }
+        for component in [safeLeaseID, "work"] {
+            let nextFD = Darwin.openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if nextFD < 0 {
+                let err = errno
+                if err == ENOENT {
+                    return
+                }
+                if err == ELOOP || err == ENOTDIR {
+                    throw WorkerDaemonError.workspaceJailViolation(
+                        "Lease workspace component '\(component)' is not a real directory"
+                    )
+                }
+                throw WorkerDaemonError.driverError(
+                    "Failed to open lease workspace component '\(component)' (errno \(err))"
+                )
+            }
+            Darwin.close(currentFD)
+            currentFD = nextFD
+        }
     }
 
     /// Resolves a path deterministically using POSIX `realpath(3)` (walking up to the nearest
@@ -1054,8 +1186,11 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     /// Parses and validates a tenant-supplied path into clean relative components strictly inside
     /// `<leaseRoot>/<leaseId>/work`, rejecting NUL bytes, `..` traversals, and out-of-jail absolute paths.
     private func resolveJailedComponents(leaseId: String, rawPath: String) throws -> (canonicalWorkDir: String, components: [String]) {
-        let workDir = try leaseWorkDirectory(for: leaseId)
-        let canonicalWorkDir = Self.posixCanonicalPath(workDir)
+        let safeLeaseID = try Self.validateLeaseID(leaseId)
+        try verifyPinnedLeaseWorkDirectoriesIfPresent(safeLeaseID: safeLeaseID)
+        let canonicalWorkDir = try leaseWorkDirectory(for: safeLeaseID)
+        let rawWorkDir = ((leaseRootPath as NSString).appendingPathComponent(safeLeaseID) as NSString)
+            .appendingPathComponent("work")
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmed.contains("\0") else {
@@ -1067,12 +1202,12 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             relativeSubpath = ""
         } else if trimmed.hasPrefix("/work/") {
             relativeSubpath = String(trimmed.dropFirst("/work/".count))
-        } else if trimmed == canonicalWorkDir || trimmed == workDir {
+        } else if trimmed == canonicalWorkDir || trimmed == rawWorkDir {
             relativeSubpath = ""
         } else if trimmed.hasPrefix(canonicalWorkDir + "/") {
             relativeSubpath = String(trimmed.dropFirst(canonicalWorkDir.count + 1))
-        } else if trimmed.hasPrefix(workDir + "/") {
-            relativeSubpath = String(trimmed.dropFirst(workDir.count + 1))
+        } else if trimmed.hasPrefix(rawWorkDir + "/") {
+            relativeSubpath = String(trimmed.dropFirst(rawWorkDir.count + 1))
         } else if trimmed.hasPrefix("/") {
             throw WorkerDaemonError.workspaceJailViolation(
                 "Absolute path '\(trimmed)' escapes lease workspace jail"
@@ -1426,15 +1561,16 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         let dirs = try acquireLeaseSlotAndDirectories(for: leaseId)
 
         let cwdPath: String
+        let cwdComponents: [String]
         if let rawCwd = payload.cwd, !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let resolved = try resolveJailedComponents(leaseId: leaseId, rawPath: rawCwd)
             cwdPath = try resolveJailedPath(leaseId: leaseId, rawPath: rawCwd)
+            cwdComponents = resolved.components
         } else {
             cwdPath = dirs.work
+            cwdComponents = []
         }
-        var cwdStat = stat()
-        guard stat(cwdPath, &cwdStat) == 0, (cwdStat.st_mode & S_IFMT) == S_IFDIR else {
-            throw WorkerDaemonError.workspaceJailViolation("exec cwd does not exist as a directory inside lease workspace")
-        }
+        try verifyPinnedLeaseDirectory(leaseId: leaseId, relativeComponents: cwdComponents)
 
         let executablePath = try resolveExecutablePath(rawExecutable, leaseId: leaseId, insideWorkDir: dirs.work)
         let execArgs = Array(payload.argv.dropFirst())
@@ -1730,22 +1866,57 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         }
     }
 
+    /// Verifies that `<leaseRoot>/<leaseId>/work/<relativeComponents>` exists as a chain of real
+    /// directories using `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` so neither `work`
+    /// nor any child `cwd` component can escape the lease jail via symlink traversal.
+    private func verifyPinnedLeaseDirectory(leaseId: String, relativeComponents: [String]) throws {
+        let safeLeaseID = try Self.validateLeaseID(leaseId)
+        let rootFD = Darwin.open(canonicalLeaseRootPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
+            throw WorkerDaemonError.driverError("Failed to open lease root directory (errno \(errno))")
+        }
+        var currentFD = rootFD
+        defer {
+            if currentFD >= 0 {
+                Darwin.close(currentFD)
+            }
+        }
+        for component in [safeLeaseID, "work"] + relativeComponents {
+            let nextFD = Darwin.openat(currentFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard nextFD >= 0 else {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "exec cwd does not exist as a directory inside lease workspace"
+                )
+            }
+            Darwin.close(currentFD)
+            currentFD = nextFD
+        }
+    }
+
     private func resolveExecutablePath(_ raw: String, leaseId: String, insideWorkDir workDir: String) throws -> String {
         guard !raw.contains("\0") else {
             throw WorkerDaemonError.workspaceJailViolation("Executable path contains NUL byte")
         }
         if raw.hasPrefix("/work/") || raw.hasPrefix("./") {
             let jailed = try resolveJailedPath(leaseId: leaseId, rawPath: raw)
+            let canonJailed = Self.posixCanonicalPath(jailed)
+            guard Self.isPath(canonJailed, insideDirectory: workDir), canonJailed != workDir else {
+                throw WorkerDaemonError.workspaceJailViolation(
+                    "Executable '\(raw)' escapes lease workspace jail"
+                )
+            }
             guard FileManager.default.isExecutableFile(atPath: jailed) else {
                 throw WorkerDaemonError.driverError("Executable '\(raw)' not found or not executable inside lease workspace")
             }
             return jailed
         }
         if raw.hasPrefix("/") {
+            let safeLeaseID = try Self.validateLeaseID(leaseId)
+            try verifyPinnedLeaseWorkDirectoriesIfPresent(safeLeaseID: safeLeaseID)
             let canon = Self.posixCanonicalPath(raw)
-            let leaseBase = try leaseBaseDirectory(for: leaseId)
+            let leaseBase = try leaseBaseDirectory(for: safeLeaseID)
             let allowedDirectories = Self.systemExecutableDirectories + Self.resolvedReadOnlyXcodeAppPaths() + [leaseBase]
-            guard allowedDirectories.contains(where: { canon.hasPrefix($0 + "/") }) else {
+            guard allowedDirectories.contains(where: { Self.isPath(canon, insideDirectory: $0) && canon != $0 }) else {
                 throw WorkerDaemonError.workspaceJailViolation(
                     "Executable '\(raw)' is outside this lease and the system tool directories"
                 )
@@ -1763,6 +1934,12 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             }
         }
         let workCandidate = try resolveJailedPath(leaseId: leaseId, rawPath: raw)
+        let canonCandidate = Self.posixCanonicalPath(workCandidate)
+        guard Self.isPath(canonCandidate, insideDirectory: workDir), canonCandidate != workDir else {
+            throw WorkerDaemonError.workspaceJailViolation(
+                "Executable '\(raw)' escapes lease workspace jail"
+            )
+        }
         if FileManager.default.isExecutableFile(atPath: workCandidate) {
             return workCandidate
         }
@@ -1805,8 +1982,15 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
     /// - Read/write strictly inside this single lease directory (`leaseDir`) and `/dev/null`
     /// - Explicit denies on `/Users`, `/Volumes`, `/Applications`, `LaunchAgents`/`LaunchDaemons`
     static func generateLeaseExecSeatbeltProfile(leaseDir: String, executablePath: String) throws -> String {
-        let canonLease = posixCanonicalPath(leaseDir)
         let rawLease = URL(fileURLWithPath: leaseDir).standardizedFileURL.path
+        var leaseStat = stat()
+        if lstat(rawLease, &leaseStat) == 0, (leaseStat.st_mode & S_IFMT) == S_IFLNK {
+            throw WorkerDaemonError.workspaceJailViolation("leaseDir must not be a symbolic link")
+        }
+        let canonLease = posixCanonicalPath(leaseDir)
+        guard canonLease != "/" else {
+            throw WorkerSandboxError.invalidPath("leaseDir must not be '/'")
+        }
         let canonExec = posixCanonicalPath(executablePath)
         for path in [leaseDir, canonLease, rawLease] {
             try validateProfileLiteral(path, label: "leaseDir")
@@ -1815,6 +1999,12 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
             try validateProfileLiteral(path, label: "executablePath")
         }
         let xcodeAppPaths = resolvedReadOnlyXcodeAppPaths()
+        let allowedExecDirs = Self.systemExecutableDirectories + xcodeAppPaths + [canonLease]
+        guard allowedExecDirs.contains(where: { Self.isPath(canonExec, insideDirectory: $0) && canonExec != $0 }) else {
+            throw WorkerDaemonError.workspaceJailViolation(
+                "Executable '\(executablePath)' is outside this lease and the system tool directories"
+            )
+        }
         let xcodeSubpathRules = xcodeAppPaths.map { "    (subpath \"\($0)\")" }.joined(separator: "\n")
 
         var ancestors: [String] = []
@@ -1924,6 +2114,22 @@ actor SandboxedWorkspaceExecutor: WorkerJobExecuting {
         """)
         if canonLease != rawLease {
             lines.append("    (subpath \"\(rawLease)\")")
+        }
+        lines.append(")")
+        // Keep the lease root and its fixed work/tmp directories immutable so an exec job cannot
+        // unlink, rename, chmod, or replace them with symlinks pointing outside the lease.
+        // Note: macOS Seatbelt has no separate `file-write-rename` op (rename checks
+        // `file-write-unlink` + `file-write-create`); `file-write*` on the literal paths blocks
+        // all mutations on those three directory entries while children under `(subpath ...)`
+        // remain writable.
+        lines.append("(deny file-write*")
+        lines.append("    (literal \"\(canonLease)\")")
+        lines.append("    (literal \"\(canonLease)/work\")")
+        lines.append("    (literal \"\(canonLease)/tmp\")")
+        if canonLease != rawLease {
+            lines.append("    (literal \"\(rawLease)\")")
+            lines.append("    (literal \"\(rawLease)/work\")")
+            lines.append("    (literal \"\(rawLease)/tmp\")")
         }
         lines.append(")")
         lines.append("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))")
@@ -2428,19 +2634,19 @@ actor WorkerDaemon {
     static let noNetworkPolicyMessage =
         "--egress-policy none requires --access-policy owner_only and --driver sandboxed-workspace, without --enable-desktop or --self-test-relay"
 
-    /// Why an `owner_only` worker must refuse `job`, or `nil` when it may run.
-    /// The backend already enforces this. A sandboxed job is not isolated from this Mac's owner,
-    /// so the worker checks again and refuses anything the backend did not state.
+    /// Why this worker must refuse `job`, or `nil` when it may run.
+    /// Every worker refuses jobs addressed to a different `nodeId`; `owner_only` workers also
+    /// verify the requester matches the Mac's owner.
     static func ownerOnlyRefusal(
         for job: MacComputeJobView,
         nodeId: String,
         ownerUserId: String?,
         accessPolicy: WorkerAccessPolicy
     ) -> String? {
-        guard accessPolicy == .ownerOnly else { return nil }
         guard job.nodeId == nodeId else {
             return "Refused: this job was issued for a different node"
         }
+        guard accessPolicy == .ownerOnly else { return nil }
         guard let ownerUserId, !ownerUserId.isEmpty else {
             return "Refused: the backend did not say which account owns this Mac"
         }
@@ -2958,6 +3164,12 @@ actor WorkerDaemon {
                     "Relay authenticated nodeId '\(authResult.nodeId)' instead of expected '\(nodeId)'"
                 )
             }
+            guard authResult.expiresAt > 0,
+                  Date(timeIntervalSince1970: TimeInterval(authResult.expiresAt)) > Date() else {
+                throw EgressRelayError.authenticationFailed(
+                    "Relay returned an already-expired egress session (expiresAt=\(authResult.expiresAt))"
+                )
+            }
             let pingStart = ContinuousClock.now
             pong = try client.ping(timeoutSeconds: config.relayTimeoutSeconds)
             guard pong.nodeId == nodeId else {
@@ -3010,7 +3222,8 @@ actor WorkerDaemon {
             sessionToken: session.sessionToken,
             expiresAt: effectiveExpiry,
             trustAnchors: relayTLSTrustAnchors,
-            timeoutSeconds: config.relayTimeoutSeconds
+            timeoutSeconds: config.relayTimeoutSeconds,
+            expectedNodeId: nodeId
         ))
         self.relayExpiresAt = effectiveExpiry
         self.relayRenewAt = effectiveExpiry.addingTimeInterval(-renewMargin)

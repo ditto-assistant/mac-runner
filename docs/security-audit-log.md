@@ -182,3 +182,14 @@ More fixes for issues reported through GitHub Private Vulnerability Reporting.
 | ID | Severity | Location | Issue | Fix Applied | Regression Test |
 |---|---|---|---|---|---|
 | **P12-01** | **High** | `NetworkIsolation.swift`, `WorkerSandbox.swift`, `ComputeCLICommands.swift`, `UserspaceNetworkBridge.swift` | Default egress relay (`egress.ditto.network:443`) and control-plane (`api.ditto.network:443`) endpoints pointed to `ditto.network`, a third-party domain not owned by Ditto, risking domain takeover of default relay/control-plane traffic and Seatbelt/`pf` allowlists. | Moved default endpoints to Ditto-owned `dittocloud.ai` subdomains (`egress.dittocloud.ai:443` and `api.dittocloud.ai:443`). | `testDefaultRelayAndControlPlaneEndpointsUseOwnedDittoCloudDomain` |
+
+---
+
+## Pass 13: Externally Reported Findings (2026-12-31)
+
+More fixes for issues reported through GitHub Private Vulnerability Reporting.
+
+| ID | Severity | Location | Issue | Fix Applied | Regression Test |
+|---|---|---|---|---|---|
+| **P13-01** | **High** | `WorkerDaemon.swift` (`SandboxedWorkspaceExecutor`) | A sandboxed `exec` job could remove or rename `$HOME/work` or `$HOME/tmp` and replace it with a symlink, causing `ensureLeaseDirectories`, `resolveJailedComponents`, `handleExec`, `resolveExecutablePath`, and `generateLeaseExecSeatbeltProfile` to follow the symlink, execute sibling-lease or host binaries, and probe `/Users`. | Pinned `<leaseId>`, `work`, `tmp`, and `cwd` via `openat(..., O_DIRECTORY \| O_NOFOLLOW \| O_CLOEXEC)`; anchored jail resolution to `canonicalLeaseRootPath`; enforced executable containment inside `resolveExecutablePath` and `generateLeaseExecSeatbeltProfile`; denied `file-write*` on the literal `<lease>`, `<lease>/work`, and `<lease>/tmp` entries in Seatbelt. | `LeaseWorkSymlinkJailEscapeTests` |
+| **P13-02** | **Medium** | `WorkerDaemon.swift`, `WorkerRelaySession.swift`, `UserspaceNetworkBridge.swift` | `MacComputeBackendClient` did not disable host system proxies when pinned, fell back to `.performDefaultHandling` on non-`serverTrust` challenges, lacked task-level challenge handling and response size bounds; `ownerOnlyRefusal` skipped `job.nodeId` validation in `public_pool`; `WorkerRelaySession` skipped `auth_ok` `nodeId` and `expiresAt` validation on per-VM data-plane connections; `DittoEgressRelayClient` fell back to host Keychain trust on empty `pinnedAnchors`. | Disabled system proxies (`connectionProxyDictionary = [:]`) when pinned, implemented session + task challenge rejection for non-`serverTrust` challenges, enforced `16 MiB` response cap via `session.bytes(for:delegate:)`, enforced `job.nodeId == nodeId` in all access policies, verified `nodeId` and non-expired `expiresAt` on both control and per-VM relay handshakes, and failed closed on empty `pinnedAnchors` or `SecTrustSet*` errors. | `PublicPoolControlAndRelayTrustTests` |

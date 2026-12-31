@@ -834,15 +834,7 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
             let pinnedAnchors = trustAnchors
             sec_protocol_options_set_verify_block(secOpts, { _, trust, complete in
                 let secTrust = sec_trust_copy_ref(trust).takeRetainedValue()
-                let sslPolicy = SecPolicyCreateSSL(true, host as CFString)
-                SecTrustSetPolicies(secTrust, sslPolicy)
-                if let pinnedAnchors, !pinnedAnchors.isEmpty {
-                    SecTrustSetAnchorCertificates(secTrust, pinnedAnchors as CFArray)
-                    SecTrustSetAnchorCertificatesOnly(secTrust, true)
-                }
-                var cfError: CFError?
-                let valid = SecTrustEvaluateWithError(secTrust, &cfError)
-                complete(valid)
+                complete(DittoEgressRelayClient.evaluateServerTrust(secTrust, host: host, pinnedAnchors: pinnedAnchors))
             }, ioQueue)
 
             let tcpOptions = NWProtocolTCP.Options()
@@ -1232,6 +1224,29 @@ final class DittoEgressRelayClient: EgressRelayTransport, @unchecked Sendable {
         self.frameAssemblyTimeoutSeconds = max(0.25, frameAssemblyTimeoutSeconds)
         self.storedSessionToken = sessionToken
         self.tlsTrustAnchors = tlsTrustAnchors
+    }
+
+    /// Evaluates a relay TLS server trust object against `host` and optional pinned CA anchors.
+    /// Fails closed when `pinnedAnchors` is non-nil and empty (never falling back to host Keychain
+    /// trust) or if any Security.framework policy/anchor call fails.
+    static func evaluateServerTrust(
+        _ secTrust: SecTrust,
+        host: String,
+        pinnedAnchors: [SecCertificate]?
+    ) -> Bool {
+        let sslPolicy = SecPolicyCreateSSL(true, host as CFString)
+        guard SecTrustSetPolicies(secTrust, sslPolicy) == errSecSuccess else {
+            return false
+        }
+        if let pinnedAnchors {
+            guard !pinnedAnchors.isEmpty,
+                  SecTrustSetAnchorCertificates(secTrust, pinnedAnchors as CFArray) == errSecSuccess,
+                  SecTrustSetAnchorCertificatesOnly(secTrust, true) == errSecSuccess else {
+                return false
+            }
+        }
+        var cfError: CFError?
+        return SecTrustEvaluateWithError(secTrust, &cfError)
     }
 
     /// Loads one or more X.509 certificates from a PEM or DER file for custom CA trust anchoring.

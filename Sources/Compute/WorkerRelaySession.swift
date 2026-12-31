@@ -13,6 +13,23 @@ final class WorkerRelaySession: @unchecked Sendable {
         let expiresAt: Date
         let trustAnchors: [SecCertificate]?
         let timeoutSeconds: Int
+        let expectedNodeId: String?
+
+        init(
+            endpoint: String,
+            sessionToken: String,
+            expiresAt: Date,
+            trustAnchors: [SecCertificate]?,
+            timeoutSeconds: Int,
+            expectedNodeId: String? = nil
+        ) {
+            self.endpoint = endpoint
+            self.sessionToken = sessionToken
+            self.expiresAt = expiresAt
+            self.trustAnchors = trustAnchors
+            self.timeoutSeconds = timeoutSeconds
+            self.expectedNodeId = expectedNodeId
+        }
     }
 
     typealias Connector = @Sendable (Credentials) throws -> any EgressRelayTransport
@@ -38,11 +55,27 @@ final class WorkerRelaySession: @unchecked Sendable {
 
     private static func connectAuthenticated(_ credentials: Credentials) throws -> any EgressRelayTransport {
         let client = DittoEgressRelayClient(endpoint: credentials.endpoint, tlsTrustAnchors: credentials.trustAnchors)
-        try client.connectAndAuthenticate(
-            sessionToken: credentials.sessionToken,
-            timeoutSeconds: credentials.timeoutSeconds
-        )
-        return client
+        do {
+            let authResult = try client.connectAndAuthenticate(
+                sessionToken: credentials.sessionToken,
+                timeoutSeconds: credentials.timeoutSeconds
+            )
+            if let expectedNodeId = credentials.expectedNodeId, authResult.nodeId != expectedNodeId {
+                throw EgressRelayError.authenticationFailed(
+                    "Relay authenticated nodeId '\(authResult.nodeId)' instead of expected '\(expectedNodeId)'"
+                )
+            }
+            guard authResult.expiresAt > 0,
+                  Date(timeIntervalSince1970: TimeInterval(authResult.expiresAt)) > Date() else {
+                throw EgressRelayError.authenticationFailed(
+                    "Relay returned an already-expired egress session (expiresAt=\(authResult.expiresAt))"
+                )
+            }
+            return client
+        } catch {
+            client.disconnect()
+            throw error
+        }
     }
 
     var isActive: Bool { (try? current()) != nil }
